@@ -80,25 +80,17 @@ python tools/sync_backend.py
 
 MIT License - see [LICENSE](LICENSE).
 
-## Related Work
+## Acknowledgement
 
-The methodology behind PARACUDA-NG builds on doctoral research in reflectance
-spectroscopy of soils carried out at Tel Aviv University:
+PARACUDA-NG takes its inspiration from the PARACUDA tool (based on Excel)
+developed by Schwartz et al. (2013) and PARACUDA II (MATLAB) by Carmon and
+Ben-Dor (2017).
 
-> Schwartz, G. (2013). *Reflectance Spectroscopy as a Rapid Tool for Quantitative
-> Mapping of Hydrocarbons Soil Contamination* (PhD dissertation). The Porter
-> School of Environmental Studies, Tel Aviv University. Supervised by
-> Prof. Eyal Ben-Dor and Dr. Gil Eshel.
+1. Schwartz, G. (2013). *Reflectance Spectroscopy as a Rapid Tool for
+   Quantitative Mapping of Hydrocarbons Soil Contamination* (PhD dissertation).
+   The Porter School of Environmental Studies, Tel Aviv University. Supervised
+   by Prof. Eyal Ben-Dor and Dr. Gil Eshel.
 
-```bibtex
-@phdthesis{Schwartz2013,
-  author  = {Schwartz, Guy},
-  title   = {Reflectance Spectroscopy as a Rapid Tool for Quantitative Mapping
-             of Hydrocarbons Soil Contamination},
-  school  = {Tel Aviv University},
-  address = {The Porter School of Environmental Studies},
-  type    = {PhD dissertation},
-  year    = {2013},
-  month   = {February}
-}
-```
+2. Carmon, N., and Ben-Dor, E. (2017). An advanced analytical approach for
+   spectral-based modelling of soil properties. *International Journal of
+   Emerging Technologies and Advanced Engineering*, 7, 90-97.
