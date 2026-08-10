@@ -64,6 +64,12 @@ def pip_names(entries) -> list:
     return [e[1] for e in entries]
 
 
+def _no_window() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+
+
 class InstallWorker(QThread):
     """Runs ``pip install --user`` for *pip_pkgs*, streaming output as log lines."""
 
@@ -87,17 +93,21 @@ class InstallWorker(QThread):
                 "  Install them yourself from the OSGeo4W Shell (Windows) or a "
                 "terminal (Linux/macOS):")
             self.logged.emit(
-                "      python -m pip install --user " + " ".join(self.pip_pkgs))
+                "      python -m pip install --user --prefer-binary "
+                + " ".join(self.pip_pkgs))
             self.finished_ok.emit(False)
             return
-        cmd = [python, "-m", "pip", "install", "--user", *self.pip_pkgs]
+        # --prefer-binary: take a slightly older release that ships a wheel
+        # rather than compile the newest one from source, which would need a C
+        # compiler QGIS users are not expected to have.
+        cmd = [python, "-m", "pip", "install", "--user", "--prefer-binary",
+               *self.pip_pkgs]
         self.logged.emit("Installing: " + " ".join(self.pip_pkgs))
         self.logged.emit("(" + " ".join(cmd) + ")")
         try:
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, bufsize=1,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                text=True, bufsize=1, creationflags=_no_window())
             for line in proc.stdout:
                 line = line.rstrip()
                 if line:

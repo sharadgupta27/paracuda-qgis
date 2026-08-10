@@ -44,7 +44,7 @@ written back as a new layer.
 
 ## Requirements
 
-QGIS **3.22+** (works on QGIS 4 / Qt6). PARACUDA-NG needs a few Python packages
+QGIS **3.30+** (works on QGIS 4 / Qt6). PARACUDA-NG needs a few Python packages
 that QGIS does not ship:
 
     scikit-learn, joblib, optuna, xgboost, rasterio, spectral
