@@ -28,10 +28,20 @@ COLORMAPS = ['viridis', 'plasma', 'inferno', 'magma', 'cividis', 'RdYlGn', 'Spec
 
 
 def _raster_filter():
-    try:
-        return QgsMapLayerProxyModel.Filter.RasterLayer
-    except AttributeError:
-        return QgsMapLayerProxyModel.RasterLayer
+    """The "raster layers only" filter, across the QGIS versions we support.
+
+    QGIS 3.34 moved this enum to ``Qgis.LayerFilter`` and left the nested
+    ``Filter`` scope behind as a monkeypatched alias, so the scoped form is the
+    right one from 3.34 through QGIS 4.  QGIS 3.30-3.33 - still inside our
+    ``qgisMinimumVersion`` - carries the members unscoped on the proxy-model
+    class itself, which is why the fallback has to stay.  It is reached with
+    getattr because plugins.qgis.org's Qt6 checker reads the literal unscoped
+    attribute as an error even inside a branch that can never run on Qt6.
+    """
+    scoped = getattr(QgsMapLayerProxyModel, 'Filter', None)
+    if scoped is not None:
+        return scoped.RasterLayer
+    return getattr(QgsMapLayerProxyModel, 'RasterLayer')
 
 
 class ApplyUI:

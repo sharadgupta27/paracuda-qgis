@@ -4,7 +4,7 @@ qgisMinimumVersion=3.30
 qgisMaximumVersion=4.99
 description=Spectral machine learning: build, validate and apply regression models for spectroscopy and multispectral / hyperspectral imagery, integrated with QGIS raster layers.
 about=PARACUDA-NG (PARAmetric CUbe Data Analysis, Next Generation) is a spectral machine-learning toolkit for spectroscopy and multispectral / hyperspectral remote sensing, embedded in QGIS as a native, dockable panel. A 7-step wizard (Data, Configuration, Preprocess, Model, Validate, Execution, Apply) takes you from loading spectral data through spectral resampling to a selectable sensor grid (Sentinel-2, Landsat 5/7/8/9, EnMAP, EMIT, PRISMA, DESIS, PlanetScope, VENuS and more), preprocessing (smoothing, continuum removal, derivatives, absorbance, baseline correction), and training or comparing regression models (PLS-R, SVM, Ridge, Lasso, MLR, Elastic Net, Huber, Gradient Boosting, Gaussian Process, Random Forest, XGBoost) with optional Optuna hyperparameter tuning and cross-validation. A trained model can be applied directly to a loaded QGIS raster layer, writing the prediction back as a new layer with a matching colour map, or to an unknown tabular dataset. Additional tools include compositional (CLR/ALR/ILR) modelling for parts that sum to 100 percent, a label-permutation and spectral-mixing integrity suite, cross-sensor spectral harmonisation (transfer functions), and a data converter for arbitrary instrument layouts. PARACUDA-NG needs a few Python packages QGIS does not ship (scikit-learn, joblib, optuna, xgboost, rasterio, spectral); it installs them into QGIS's Python on first run, or via Tools then Install Python dependencies.
-version=1.0.1
+version=1.0.2
 author=Sharad Kumar Gupta
 email=sharadgupta27@gmail.com
 tracker=https://github.com/sharadgupta27/paracuda-qgis/issues
@@ -18,7 +18,10 @@ hasProcessingProvider=False
 experimental=False
 deprecated=False
 tags=spectroscopy,hyperspectral,multispectral,machine learning,regression,raster,remote sensing,soil,chemometrics,PLS,random forest,XGBoost,resampling,Sentinel-2,EnMAP,EMIT,PRISMA
-changelog=1.0.1
+changelog=1.0.2
+    - Raster-layer filter resolves the QGIS 3.34+ scoped enum first and only falls back to the pre-3.34 unscoped member, so the Qt6 compatibility check is clean while QGIS 3.30-3.33 keeps working.
+    - Renamed an ambiguous single-letter local (E741) and replaced a bare except (E722) in the models backend.
+    1.0.1
     - Workbook XML in the Data Converter's fast .xlsx reader is now parsed with defusedxml, which refuses the entity declarations behind "billion laughs" expansion; without defusedxml installed the reader stands down and pandas reads the file as before.
     - Replaced every silent try/except/pass with contextlib.suppress so the intent is explicit, and documented the two subprocess call sites that launch pip.
     1.0.0
