@@ -17,6 +17,7 @@ vendored backend (``detect_orientation`` / ``detect_wavelength_columns`` /
 """
 from __future__ import annotations
 
+import contextlib
 import os
 
 import pandas as pd
@@ -60,10 +61,8 @@ class DataConverterDialog(QDialog):
         # stylesheet - apply the theme here or the cards, tabs and buttons fall
         # back to the raw Qt look and stop matching the desktop converter.
         self._pal = palette or theme_qt.get_palette()
-        try:
+        with contextlib.suppress(Exception):  # noqa: BLE001 - styling must never block the tool
             self.setStyleSheet(theme_qt.build_qss(self._pal))
-        except Exception:  # noqa: BLE001 - styling must never block the tool
-            pass
 
         self.df = None
         self.df2 = None
@@ -470,10 +469,8 @@ class DataConverterDialog(QDialog):
         self.ed_path.setText(path)
         self.combo_sheet.blockSignals(True)
         self.combo_sheet.clear()
-        try:
+        with contextlib.suppress(Exception):  # noqa: BLE001 - an unreadable sheet list is not fatal
             self.combo_sheet.addItems([str(s) for s in get_sheet_names(path)])
-        except Exception:  # noqa: BLE001 - an unreadable sheet list is not fatal
-            pass
         self.combo_sheet.blockSignals(False)
 
     def _browse_file2(self):
@@ -485,10 +482,8 @@ class DataConverterDialog(QDialog):
         self.path2 = path
         self.ed_path2.setText(path)
         self.combo_sheet2.clear()
-        try:
+        with contextlib.suppress(Exception):  # noqa: BLE001
             self.combo_sheet2.addItems([str(s) for s in get_sheet_names(path)])
-        except Exception:  # noqa: BLE001
-            pass
 
     def _toggle_merge(self, on):
         self.merge_inner.setVisible(bool(on))
@@ -634,10 +629,8 @@ class DataConverterDialog(QDialog):
 
         wl_numeric = []
         for c in wl_cols:
-            try:
+            with contextlib.suppress((ValueError, TypeError)):
                 wl_numeric.append(float(str(c)))
-            except (ValueError, TypeError):
-                pass
         if wl_numeric:
             wl_strs = [str(int(v)) if v == int(v) else str(v)
                        for v in sorted(wl_numeric)]
@@ -791,14 +784,12 @@ class DataConverterDialog(QDialog):
         except Exception:  # noqa: BLE001
             orientation = "row-wise"
         if orientation == "col-wise":
-            try:
+            with contextlib.suppress(Exception):  # noqa: BLE001
                 idx = df.columns[0]
                 is_wl_row = df[idx].apply(_is_wavelength_value)
                 props = df[~is_wl_row].set_index(idx).T
                 df = props.apply(pd.to_numeric, errors="coerce")
                 wl_cols = []
-            except Exception:  # noqa: BLE001
-                pass
 
         show_distribution(
             df, wavelength_cols=wl_cols, palette=self._pal, parent=self,

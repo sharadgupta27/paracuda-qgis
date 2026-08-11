@@ -17,7 +17,7 @@ anything.
 from __future__ import annotations
 
 import importlib
-import subprocess
+import subprocess  # nosec B404 - fixed pip argv below, never a shell
 
 from qgis.PyQt.QtCore import QThread, pyqtSignal
 
@@ -36,6 +36,10 @@ OPTIONAL = [
     ("xgboost", "xgboost", "the XGBoost model"),
     ("rasterio", "rasterio", "image prediction I/O"),
     ("spectral", "spectral", "ENVI image support"),
+    # Hardened XML parser for workbook internals.  Without it the converter's
+    # fast .xlsx reader stands down and pandas reads the file instead, so this
+    # buys speed, not capability.
+    ("defusedxml", "defusedxml", "the fast .xlsx reader"),
 ]
 
 
@@ -66,8 +70,6 @@ def pip_names(entries) -> list:
 
 def _no_window() -> int:
     return getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-
 
 
 class InstallWorker(QThread):
@@ -105,7 +107,10 @@ class InstallWorker(QThread):
         self.logged.emit("Installing: " + " ".join(self.pip_pkgs))
         self.logged.emit("(" + " ".join(cmd) + ")")
         try:
-            proc = subprocess.Popen(
+            # nosec B603 - cmd is the resolved interpreter plus pip arguments
+            # built from string literals and self.pip_pkgs, which is the
+            # module's own hardcoded package list; no shell, no user input.
+            proc = subprocess.Popen(  # nosec B603
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, bufsize=1, creationflags=_no_window())
             for line in proc.stdout:

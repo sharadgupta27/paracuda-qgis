@@ -13,6 +13,7 @@ thread.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import numpy as np
 
@@ -212,7 +213,7 @@ def report_resampling_target(ctx: RunContext) -> None:
     # inside an excluded region (e.g. Sentinel-2 B12 @ 2190 nm with a 400-1700 nm
     # range) - so a "9 instead of 10 bands" result isn't mistaken for a bug.
     if ctx.sensor and ctx.sensor != "Custom":
-        try:
+        with contextlib.suppress(Exception):  # noqa: BLE001
             from ..preprocessing.data_processing import (SATELLITE_SENSORS,
                                                        parse_exclude_ranges)
             nominal = list(SATELLITE_SENSORS.get(ctx.sensor, {}).get("reflective", []))
@@ -233,8 +234,6 @@ def report_resampling_target(ctx: RunContext) -> None:
             if dropped:
                 ctx.status(f"  ↳ {len(dropped)} of {len(nominal)} {ctx.sensor} bands "
                            f"omitted: " + "; ".join(dropped))
-        except Exception:  # noqa: BLE001
-            pass
 
 
 def verify_resampling_feasible(ctx: RunContext) -> bool:
@@ -830,7 +829,7 @@ def _print_ranking(ctx, prop, comparison_df):
         except (TypeError, ValueError):
             return f"{'-':>{width}}"
 
-    try:
+    with contextlib.suppress(Exception):  # noqa: BLE001
         ctx.status("\n" + "─" * 110)
         ctx.status(f"MODEL SUMMARY - {prop} (ranked by Score):")
         ctx.status(f"{'Rank':<5} {'Model':<22} {'Train R2':>9} {'Test R2':>9} "
@@ -849,8 +848,6 @@ def _print_ranking(ctx, prop, comparison_df):
         ctx.status("─" * 110)
         ctx.status("  RMSEP = RMSE on the held-out split | nRMSEP = % of observed "
                    "range | RPD = SD/RMSE (>2 good, >2.5 excellent)\n")
-    except Exception:  # noqa: BLE001
-        pass
 
 
 def run_compositional(ctx: RunContext, output_path: str) -> None:

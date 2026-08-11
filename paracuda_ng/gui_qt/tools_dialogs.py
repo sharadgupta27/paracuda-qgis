@@ -13,6 +13,7 @@ each with the same Save actions.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 
 import numpy as np
@@ -35,12 +36,10 @@ def _extract_spectra(df):
     """Return (X, wavelengths) for the numeric wavelength columns of *df*."""
     wl_cols = []
     for col in df.columns:
-        try:
+        with contextlib.suppress((ValueError, TypeError)):
             val = float(col)
             if 0.3 <= val <= 20000:
                 wl_cols.append(col)
-        except (ValueError, TypeError):
-            pass
     return df[wl_cols].values.astype(float), [float(c) for c in wl_cols]
 
 

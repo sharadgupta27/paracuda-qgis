@@ -9,6 +9,7 @@ layer.  Port of the Apply controls + handlers from ``gui/data_io_mixin`` /
 """
 from __future__ import annotations
 
+import contextlib
 import os
 
 from qgis.PyQt.QtWidgets import (
@@ -551,10 +552,8 @@ class ApplyUI:
             layer.setRenderer(renderer)
             layer.triggerRepaint()
             if panel.iface is not None:
-                try:
+                with contextlib.suppress(Exception):
                     panel.iface.layerTreeView().refreshLayerSymbology(layer.id())
-                except Exception:
-                    pass
             panel.append_status(f"  ↳ Applied '{panel.colormap}' colormap to the "
                                 f"QGIS layer ({vmin:.3g}–{vmax:.3g}).")
         except Exception as e:  # noqa: BLE001

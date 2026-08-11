@@ -21,6 +21,7 @@ module owns the shell, theming, menu, clock and the shared state object.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import socket
 from datetime import datetime
@@ -414,11 +415,9 @@ class ParacudaPanel(_DockBase):
         for sig_name in ("currentTextChanged", "textChanged", "toggled"):
             sig = getattr(widget, sig_name, None)
             if sig is not None:
-                try:
+                with contextlib.suppress(Exception):
                     sig.connect(slot)
                     break
-                except Exception:
-                    pass
 
     def refresh_flow(self):
         if hasattr(self, "_flow_timer"):

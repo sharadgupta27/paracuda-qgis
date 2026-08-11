@@ -8,6 +8,7 @@ rebuilt in Qt.
 """
 from __future__ import annotations
 
+import contextlib
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QSplitter, QLineEdit, QListWidget,
@@ -59,11 +60,9 @@ class HelpDialog(QDialog):
 
         split = QSplitter(Qt.Orientation.Horizontal)
         self.topics = QListWidget()
-        try:
+        with contextlib.suppress(Exception):
             for t in self.assistant.get_all_topics():
                 self.topics.addItem(t)
-        except Exception:
-            pass
         self.topics.itemClicked.connect(
             lambda it: self._show(self.assistant.find_best_match(it.text())))
         split.addWidget(self.topics)

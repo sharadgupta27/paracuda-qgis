@@ -5,6 +5,7 @@ Wires a toolbar button and a Plugins-menu entry that toggle the PARACUDA-NG dock
 panel (the 7-step spectral-ML wizard).  The panel and all scientific work live in
 ``gui_qt`` / the vendored backend packages.
 """
+import contextlib
 import os
 
 from qgis.PyQt.QtCore import Qt
@@ -26,11 +27,9 @@ class ParacudaPlugin:
         self.menu = "&PARACUDA-NG"
         # Prevent scikit-learn/joblib worker PROCESSES from relaunching the QGIS
         # executable (they would otherwise open many QGIS windows on multi-core runs).
-        try:
+        with contextlib.suppress(Exception):
             from .gui_qt.parallel import redirect_child_executable
             redirect_child_executable()
-        except Exception:
-            pass
 
     # -- QGIS lifecycle ----------------------------------------------------
     def initGui(self):
@@ -46,10 +45,8 @@ class ParacudaPlugin:
 
     def unload(self):
         if self.panel is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self.iface.removeDockWidget(self.panel)
-            except Exception:
-                pass
             self.panel.deleteLater()
             self.panel = None
         if self.action is not None:
@@ -87,7 +84,7 @@ class ParacudaPlugin:
         It opens floating at roughly nine-tenths of the QGIS window instead;
         it stays dockable, so dragging it to an edge still works.
         """
-        try:
+        with contextlib.suppress(Exception):
             mw = self.iface.mainWindow()
             geo = mw.geometry()
             self.panel.setFloating(True)
@@ -105,8 +102,6 @@ class ParacudaPlugin:
             x = max(geo.x(), min(x, geo.x() + geo.width() - width))
             y = max(geo.y(), min(y, geo.y() + geo.height() - height))
             self.panel.move(x, y)
-        except Exception:
-            pass
 
     def _create_panel(self):
         from .gui_qt.main_panel import ParacudaPanel
@@ -115,12 +110,10 @@ class ParacudaPlugin:
         self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.panel)
         # Restrict where it may dock so it can't be dropped into the central map
         # area; the default geometry (applied on first show) floats it.
-        try:
+        with contextlib.suppress(Exception):
             self.panel.setAllowedAreas(
                 Qt.DockWidgetArea.LeftDockWidgetArea
                 | Qt.DockWidgetArea.RightDockWidgetArea)
-        except Exception:
-            pass
         # Keep the toolbar toggle in sync when the user closes the dock via its X.
         self.panel.visibilityChanged.connect(
             lambda vis: self.action.setChecked(vis) if self.action else None

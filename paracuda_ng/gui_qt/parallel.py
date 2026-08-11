@@ -71,10 +71,8 @@ def python_executable():
     roots = []
     if exe:
         roots.append(os.path.dirname(exe))
-    try:  # where this interpreter's scripts/binaries live
+    with contextlib.suppress(Exception):
         roots.append(sysconfig.get_path("scripts"))
-    except Exception:
-        pass
     base = getattr(sys, "base_prefix", "") or ""
     if base:
         roots += [base, os.path.join(base, "bin"), os.path.join(base, "Scripts")]
@@ -96,13 +94,9 @@ def redirect_child_executable() -> None:
     candidate = python_executable()
     if not candidate:
         return
-    try:
+    with contextlib.suppress(Exception):
         import multiprocessing
         multiprocessing.set_executable(candidate)
-    except Exception:
-        pass
-    try:  # loky keeps its own notion of the executable
+    with contextlib.suppress(Exception):
         from joblib.externals.loky.backend import context as _loky_ctx
         _loky_ctx.set_executable(candidate)
-    except Exception:
-        pass

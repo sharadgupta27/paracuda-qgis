@@ -17,6 +17,7 @@ QPushButton (``btn.setProperty("variant", "primary")``).
 """
 from __future__ import annotations
 
+import contextlib
 try:  # vendored alongside the plugin
     from ..paracuda_theme import (PALETTES, DEFAULT_THEME, get_palette,
                                 list_palettes, load_theme_name, save_theme_name)
@@ -222,8 +223,6 @@ def apply_theme(widget, name: str | None = None) -> dict:
     non-QSS colouring (mirrors how the desktop kept ``self._palette``).
     """
     palette = get_palette(name)
-    try:
+    with contextlib.suppress(Exception):
         widget.setStyleSheet(build_qss(palette))
-    except Exception:
-        pass
     return palette

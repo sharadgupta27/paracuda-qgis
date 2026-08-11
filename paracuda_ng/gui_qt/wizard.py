@@ -11,6 +11,7 @@ scaffolded and filled in over Phases 3-4.
 """
 from __future__ import annotations
 
+import contextlib
 import multiprocessing
 
 from qgis.PyQt.QtWidgets import (
@@ -799,7 +800,7 @@ class WizardSteps:
     def _current_preprocess_kwargs(self):
         m = self.combo_preprocess.currentText()
         k = {}
-        try:
+        with contextlib.suppress((ValueError, AttributeError)):
             if m == "Smoothing":
                 k['window_length'] = int(self.ed_smooth_window.text())
                 k['polyorder'] = int(self.ed_smooth_poly.text())
@@ -809,8 +810,6 @@ class WizardSteps:
             elif m == "Baseline Correction":
                 k['baseline_method'] = self.combo_baseline_method.currentText()
                 k['degree'] = int(self.ed_baseline_degree.text())
-        except (ValueError, AttributeError):
-            pass
         return k
 
     # ============================================ model-step handlers
