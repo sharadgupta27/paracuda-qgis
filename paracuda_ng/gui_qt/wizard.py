@@ -36,6 +36,14 @@ _FWHM_METHODS = {"Gaussian SRF", "Empirical SRF", "Band Averaging"}
 # Sourced from the shared backend so the Qt panel, the desktop tool and the
 # PyPI package always offer exactly the same preprocessing methods.
 from ..preprocessing.data_processing import PREPROCESS_METHODS  # noqa: E402
+# Uncertainty-analysis catalogue (pure-Python constants; the heavy numerics are
+# imported by the engine on the worker thread).
+from ..validation.uncertainty import (  # noqa: E402
+    DEFAULT_SETTINGS as UNC_DEFAULTS, METHODS as UNC_METHODS,
+    METHOD_ORDER as UNC_METHOD_ORDER, SHORT_NAMES as UNC_SHORT,
+    CONFIDENCE_LEVELS as UNC_LEVELS, normalize_settings as unc_normalize_settings,
+    METHOD_HELP as UNC_METHOD_HELP, UNCERTAINTY_HELP as UNC_HELP_TEXT,
+)
 
 
 def _hsep():
@@ -74,6 +82,7 @@ class WizardSteps:
         self.on_model_change()
         self.on_cv_change()
         self.on_mode_change()
+        self._sync_uncertainty()
         self._set_data_dependent_enabled(False)
 
     # ================================================================= step 1
@@ -457,6 +466,8 @@ class WizardSteps:
         bv.addWidget(self.frame_cv_params)
         v.addWidget(box)
 
+        v.addWidget(self._build_uncertainty_box())
+
         rbox = QGroupBox("Resource Allocation")
         rv = QVBoxLayout(rbox)
         rv.addWidget(QLabel("CPU Cores:"))
@@ -466,6 +477,159 @@ class WizardSteps:
         v.addWidget(rbox)
         v.addStretch(1)
         return page
+
+    def _build_uncertainty_box(self):
+        """Uncertainty Analysis group: what to estimate when the model is trained."""
+        def caption(text):
+            lbl = QLabel(text)
+            lbl.setObjectName("Hint")
+            lbl.setWordWrap(True)
+            return lbl
+
+        def section(text):
+            lbl = QLabel(text)
+            lbl.setStyleSheet("font-weight: bold; color: #0066cc;")
+            return lbl
+
+        ubox = QGroupBox("Uncertainty Analysis")
+        uv = QVBoxLayout(ubox)
+        top = QHBoxLayout()
+        self.chk_unc = QCheckBox("Estimate prediction uncertainty")
+        self.chk_unc.setChecked(UNC_DEFAULTS['enabled'])
+        self.chk_unc.toggled.connect(self._sync_uncertainty)
+        top.addWidget(self.chk_unc)
+        top.addStretch(1)
+        btn_help = QPushButton("ⓘ How does this work?")
+        btn_help.clicked.connect(self.show_uncertainty_help)
+        top.addWidget(btn_help)
+        uv.addLayout(top)
+        uv.addWidget(caption(
+            "Gives every prediction a range that should contain the true value. When "
+            "you Run, the ranges are checked on the training, cross-validation and "
+            "test sets; the result is saved with the model so step 7 (Apply) can add "
+            "ranges to new data and images."))
+
+        self.unc_body = QWidget()
+        bv = QVBoxLayout(self.unc_body)
+        bv.setContentsMargins(0, 2, 0, 0)
+
+        lvl = QHBoxLayout()
+        lvl.addWidget(QLabel("Confidence level:"))
+        self.combo_unc_level = QComboBox()
+        self.combo_unc_level.addItems(UNC_LEVELS)
+        self.combo_unc_level.setCurrentText(f"{UNC_DEFAULTS['level']:.2f}")
+        lvl.addWidget(self.combo_unc_level)
+        lvl.addStretch(1)
+        bv.addLayout(lvl)
+        bv.addWidget(caption("0.95 = the true value is inside its range 95 times in 100."))
+
+        bv.addWidget(section("Interval methods (choose one or more)"))
+        self.chk_unc_methods = {}
+        for key in UNC_METHOD_ORDER:
+            row = QHBoxLayout()
+            cb = QCheckBox(UNC_METHODS[key])
+            cb.setChecked(key in UNC_DEFAULTS['methods'])
+            cb.toggled.connect(self._sync_uncertainty)
+            self.chk_unc_methods[key] = cb
+            row.addWidget(cb)
+            row.addStretch(1)
+            if key == 'bootstrap':
+                row.addWidget(QLabel("Bootstrap refits:"))
+                self.ed_unc_nboot = QLineEdit(str(UNC_DEFAULTS['n_boot']))
+                self.ed_unc_nboot.setFixedWidth(56)
+                row.addWidget(self.ed_unc_nboot)
+            bv.addLayout(row)
+            cap = caption(UNC_METHOD_HELP[key][0])
+            cap.setContentsMargins(22, 0, 0, 2)
+            bv.addWidget(cap)
+
+        bv.addWidget(section("Known error sources (optional)"))
+        g = QGridLayout()
+        g.setColumnStretch(2, 1)
+        g.addWidget(QLabel("Lab (reference) error σ:"), 0, 0)
+        self.ed_unc_sigma_ref = QLineEdit("")
+        self.ed_unc_sigma_ref.setPlaceholderText("blank = unknown")
+        self.ed_unc_sigma_ref.setFixedWidth(110)
+        g.addWidget(self.ed_unc_sigma_ref, 0, 1)
+        g.addWidget(QLabel("Instrument noise σ:"), 1, 0)
+        self.combo_unc_sigma_x = QComboBox()
+        self.combo_unc_sigma_x.setEditable(True)
+        self.combo_unc_sigma_x.addItems(["Auto", "0"])
+        self.combo_unc_sigma_x.setFixedWidth(110)
+        g.addWidget(self.combo_unc_sigma_x, 1, 1)
+        g.addWidget(QLabel("Noise draws:"), 2, 0)
+        self.ed_unc_mc = QLineEdit(str(UNC_DEFAULTS['mc_draws']))
+        self.ed_unc_mc.setFixedWidth(110)
+        g.addWidget(self.ed_unc_mc, 2, 1)
+        bv.addLayout(g)
+        bv.addWidget(caption("Lab error is in the property's units. Instrument noise is in "
+                             "reflectance units and used by Faber-Kowalski; 'Auto' "
+                             "estimates it from dense hyperspectral data."))
+        bv.addWidget(caption("Output: 'Unc_…' sheets in the results workbook, extra pages "
+                             "in the PDF report and figures in the Visualization tab."))
+        uv.addWidget(self.unc_body)
+        return ubox
+
+    def _sync_uncertainty(self, *_):
+        on = self.chk_unc.isChecked()
+        self.unc_body.setEnabled(on)
+        self.ed_unc_nboot.setEnabled(on and self.chk_unc_methods['bootstrap'].isChecked())
+        fk = on and self.chk_unc_methods['fk'].isChecked()
+        self.combo_unc_sigma_x.setEnabled(fk)
+        self.ed_unc_mc.setEnabled(fk)
+        if hasattr(self.panel, "flow"):
+            with contextlib.suppress(Exception):
+                self.panel.refresh_flow()
+
+    def show_uncertainty_help(self):
+        """Plain-language explanation of the uncertainty analysis."""
+        from qgis.PyQt.QtWidgets import QDialog, QPlainTextEdit
+        dlg = QDialog(self.panel)
+        dlg.setWindowTitle("Uncertainty Analysis - how it works")
+        dlg.resize(760, 640)
+        lay = QVBoxLayout(dlg)
+        txt = QPlainTextEdit()
+        txt.setReadOnly(True)
+        body = UNC_HELP_TEXT + "\nTHE FIVE METHODS\n"
+        for key in UNC_METHOD_ORDER:
+            body += f"\n{UNC_METHODS[key]}\n  {UNC_METHOD_HELP[key][1]}\n"
+        txt.setPlainText(body)
+        lay.addWidget(txt)
+        close = QPushButton("Close")
+        close.clicked.connect(dlg.accept)
+        lay.addWidget(close)
+        dlg.exec()
+
+    def uncertainty_settings(self):
+        """Validated settings dict for ``validation.uncertainty`` (training)."""
+        raw = {
+            'enabled': self.chk_unc.isChecked(),
+            'methods': [k for k, cb in self.chk_unc_methods.items() if cb.isChecked()],
+            'level': self.combo_unc_level.currentText(),
+            'n_boot': self.ed_unc_nboot.text(),
+            'sigma_ref': self.ed_unc_sigma_ref.text(),
+            'sigma_x': self.combo_unc_sigma_x.currentText(),
+            'mc_draws': self.ed_unc_mc.text(),
+        }
+        return unc_normalize_settings(raw)
+
+    def uncertainty_flow_text(self):
+        if not self.chk_unc.isChecked():
+            return "Uncertainty: off"
+        keys = [k for k, cb in self.chk_unc_methods.items() if cb.isChecked()]
+        return ("Uncertainty: " + ", ".join(UNC_SHORT[k] for k in keys)) if keys \
+            else "Uncertainty: no method"
+
+    def _reset_uncertainty(self):
+        self.chk_unc.setChecked(UNC_DEFAULTS['enabled'])
+        for k, cb in self.chk_unc_methods.items():
+            cb.setChecked(k in UNC_DEFAULTS['methods'])
+        self.combo_unc_level.setCurrentText(f"{UNC_DEFAULTS['level']:.2f}")
+        self.ed_unc_nboot.setText(str(UNC_DEFAULTS['n_boot']))
+        self.ed_unc_sigma_ref.clear()
+        self.combo_unc_sigma_x.setCurrentText("Auto")
+        self.ed_unc_mc.setText(str(UNC_DEFAULTS['mc_draws']))
+        self._sync_uncertainty()
 
     # ================================================================= step 6
     def _build_execution(self):
@@ -1005,6 +1169,7 @@ class WizardSteps:
 
         ctx.cv_strategy = self.combo_cv.currentText()
         ctx.cv_params = self._cv_params()
+        ctx.uncertainty = self.uncertainty_settings()
         ctx.export_stats = self.chk_export_stats.isChecked()
 
         ctx.model_type = self.combo_model.currentText()
@@ -1138,6 +1303,7 @@ class WizardSteps:
         self.ed_test_size.setText("0.2")
         self.combo_cv.setCurrentText("None")
         self.combo_cores.setCurrentText("1")
+        self._reset_uncertainty()
 
         # ── Selection labels ───────────────────────────────────────────
         self.lbl_selected.setText("No properties selected")
@@ -1154,6 +1320,7 @@ class WizardSteps:
             au.chk_export_cube.setChecked(False)
             au.combo_cmap.setCurrentText("viridis")
             au._last_out_path = None
+            au.reset_uncertainty()
 
         # ── Reflectance-spectra view controls ──────────────────────────
         panel.spectra_count.setText("10")

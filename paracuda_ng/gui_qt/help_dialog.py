@@ -15,7 +15,7 @@ from qgis.PyQt.QtWidgets import (
     QPlainTextEdit, QTextBrowser, QLabel, QPushButton,
 )
 
-def _plugin_version(default="1.0.0"):
+def _plugin_version(default="2.0.0"):
     """Read the version from metadata.txt - the plugin's single source of truth.
 
     QGIS itself reads the version from that file, so hardcoding a second copy
@@ -92,11 +92,18 @@ class HelpDialog(QDialog):
         self.view.setHtml(help_blocks_to_html(text or ""))
 
 
+# Developers, in display order: (name, e-mail).
+DEVELOPERS = [
+    ("Sharad Kumar Gupta", "sharadgupta27@gmail.com"),
+    ("Jonti Evan Shepherd", "jontis@mail.tau.ac.il"),
+]
+
+
 class AboutDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("About PARACUDA-NG")
-        self.resize(460, 360)
+        self.resize(480, 420)
         v = QVBoxLayout(self)
         title = QLabel("PARACUDA-NG")
         title.setObjectName("Title")
@@ -118,16 +125,39 @@ class AboutDialog(QDialog):
             "regression models (PLS-R, SVM, Random Forest, XGBoost and more), then\n"
             "apply a trained model to a QGIS raster layer and add the prediction\n"
             "back as a new layer.\n\n"
-            "Author: Sharad Kumar Gupta\n"
+            "Developers: " + " & ".join(name for name, _mail in DEVELOPERS) + "\n"
             "License: MIT")
         v.addWidget(body, 1)
+        contact = QLabel(
+            "<b>Contact:</b><br>" + "<br>".join(
+                f"{name}, <a href='mailto:{mail}'>{mail}</a>" for name, mail in DEVELOPERS))
+        contact.setTextFormat(Qt.TextFormat.RichText)
+        contact.setOpenExternalLinks(True)
+        contact.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        v.addWidget(contact)
         close = QPushButton("Close")
         close.clicked.connect(self.accept)
         v.addWidget(close)
 
 
 WHATS_NEW = [
-    ("PARACUDA-NG 3.0 - now a native QGIS plugin", [
+    ("2.0.0 - Uncertainty Analysis", [
+        "Step ⑤ Validate: tick 'Estimate prediction uncertainty', choose the confidence "
+        "level and interval methods (each explained in one line) and optionally the lab "
+        "error and instrument noise. 'How does this work?' explains it in plain language.",
+        "Training, cross-validation and test predictions get ranges that are checked "
+        "(PICP, width, PIT, quantile coverage, CRPS) and reported with bias, RMSEP, "
+        "SEP, RPIQ and Lin's concordance in the workbook, PDF report and Visualization tab.",
+        "Step ⑦ Apply: 'Add prediction intervals' (tabular) and 'Create uncertainty "
+        "maps' (image, added to QGIS as a layer) give new data an expected range per "
+        "sample / pixel with an out-of-domain flag. Model Management shows whether the "
+        "model carries an uncertainty model.",
+        "Optional 'SOC Stock' group: stock (Mg C/ha) with GUM + Monte Carlo uncertainty.",
+    ]),
+    ("2.0.0 - Tooltips", [
+        "Hover over any button, checkbox, drop-down or field for a short explanation.",
+    ]),
+    ("1.0.0 - now a native QGIS plugin", [
         "The full 7-step PARACUDA-NG workflow rebuilt in Qt as a dockable QGIS panel.",
         "Apply-to-image reads a loaded QGIS raster layer and writes the prediction "
         "back as a new layer.",

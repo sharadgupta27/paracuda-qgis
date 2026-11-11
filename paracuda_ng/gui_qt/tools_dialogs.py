@@ -31,6 +31,36 @@ from .mpl_canvas import FigureView
 from .parallel import threaded_joblib
 
 
+def _run_off_ui_thread(fn):
+    """Run ``fn()`` on a worker thread while the Qt event loop keeps running,
+    so QGIS stays responsive during long fits; returns ``fn()``'s value or
+    re-raises its exception.  ``fn`` must not touch Qt widgets."""
+    import threading
+    from qgis.PyQt.QtCore import QEventLoop, QTimer
+    result = {}
+
+    def _work():
+        try:
+            # joblib's backend choice is thread-local: set it in this thread.
+            with threaded_joblib(1):
+                result['value'] = fn()
+        except BaseException as exc:  # noqa: BLE001 - re-raised below
+            result['error'] = exc
+
+    worker = threading.Thread(target=_work, daemon=True)
+    worker.start()
+    loop = QEventLoop()
+    timer = QTimer()
+    timer.timeout.connect(lambda: None if worker.is_alive() else loop.quit())
+    timer.start(50)
+    (getattr(loop, 'exec', None) or loop.exec_)()
+    timer.stop()
+    worker.join()
+    if 'error' in result:
+        raise result['error']
+    return result.get('value')
+
+
 # ---------------------------------------------------------------- shared helper
 def _extract_spectra(df):
     """Return (X, wavelengths) for the numeric wavelength columns of *df*."""
@@ -201,7 +231,8 @@ class RandomizeDialog(QDialog):
 
     # ------------------------------------------------------- permutation test
     def _run_perm(self):
-        from ..preprocessing.data_processing import randomize_label_test
+        from ..preprocessing.data_processing import (
+            randomize_label_test, permutation_n_components, permutation_p_value)
         from sklearn.cross_decomposition import PLSRegression
         from sklearn.model_selection import cross_val_score
         from matplotlib.figure import Figure
@@ -210,20 +241,26 @@ class RandomizeDialog(QDialog):
             n_perm = max(10, int(self.perm_n.text()))
             cv_k = max(2, int(self.perm_cv.text()))
             X, y = self._xy(prop)
-            n_comp = min(5, X.shape[1], len(y) - 1)
             cv_k = min(cv_k, len(y))
+            # Observed and permuted fits share the folds AND the component count.
+            n_comp = permutation_n_components(X.shape[0], X.shape[1], cv_k)
+
+            def _compute():
+                perm = randomize_label_test(X, y, n_permutations=n_perm,
+                                            n_components=n_comp, cv=cv_k)
+                obs = float(np.mean(cross_val_score(
+                    PLSRegression(n_components=n_comp), X, y,
+                    cv=cv_k, scoring='r2')))
+                return perm, obs
+
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
-                with threaded_joblib(1):
-                    perm_scores = randomize_label_test(
-                        X, y, n_permutations=n_perm, cv=cv_k)
-                    obs_r2 = float(np.mean(cross_val_score(
-                        PLSRegression(n_components=n_comp), X, y,
-                        cv=cv_k, scoring='r2')))
+                perm_scores, obs_r2 = _run_off_ui_thread(_compute)
             finally:
                 QApplication.restoreOverrideCursor()
             perm_scores = np.asarray(perm_scores)
-            p_val = float(np.mean(perm_scores >= obs_r2))
+            # (b + 1) / (m + 1): never 0 with a finite number of permutations.
+            p_val = permutation_p_value(perm_scores, obs_r2)
 
             fig = Figure(figsize=(6.2, 3.2), tight_layout=True)
             ax = fig.add_subplot(111)
@@ -313,17 +350,23 @@ class RandomizeDialog(QDialog):
                     "values). Try a larger fraction or dataset.")
                 return
 
-            n_comp = min(5, X.shape[1], len(y) - 1)
+            from ..preprocessing.data_processing import permutation_n_components
             cv_k = min(cv_k, len(y))
+            # Valid for the smallest CV training fold.
+            n_comp = permutation_n_components(X.shape[0], X.shape[1], cv_k)
+
+            def _compute():
+                a = float(np.mean(cross_val_score(
+                    PLSRegression(n_components=n_comp), X, y,
+                    cv=cv_k, scoring='r2')))
+                b = float(np.mean(cross_val_score(
+                    PLSRegression(n_components=n_comp), X_mix, y_mix,
+                    cv=cv_k, scoring='r2')))
+                return a, b
+
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
-                with threaded_joblib(1):
-                    r2_orig = float(np.mean(cross_val_score(
-                        PLSRegression(n_components=n_comp), X, y,
-                        cv=cv_k, scoring='r2')))
-                    r2_mix = float(np.mean(cross_val_score(
-                        PLSRegression(n_components=n_comp), X_mix, y_mix,
-                        cv=cv_k, scoring='r2')))
+                r2_orig, r2_mix = _run_off_ui_thread(_compute)
             finally:
                 QApplication.restoreOverrideCursor()
             delta = r2_orig - r2_mix

@@ -34,7 +34,7 @@ from qgis.PyQt.QtWidgets import (
 from ..utils.data_converter import (
     detect_orientation, detect_wavelength_columns, detect_name_column,
     detect_property_columns, convert_to_paracuda, get_sheet_names,
-    _is_wavelength_value, _is_micrometer_series,
+    _is_wavelength_value, _is_micrometer_series, _wavelength_mask,
 )
 from . import theme_qt
 from .worker import load_dataframe_async
@@ -599,9 +599,10 @@ class DataConverterDialog(QDialog):
             # In a transposed file the property names are the string values of
             # the first column - the rows that are not wavelengths.
             idx_col = df.columns[0]
+            wl_mask = _wavelength_mask(df[idx_col])
             self._prop_cols_detected = [
-                v for v in df[idx_col]
-                if pd.notna(v) and str(v).strip() and not _is_wavelength_value(v)]
+                v for v, is_wl in zip(df[idx_col], wl_mask)
+                if pd.notna(v) and str(v).strip() and not is_wl]
         else:
             self._prop_cols_detected = detect_property_columns(
                 df, wl_cols, self._name_col_detected)
@@ -786,7 +787,7 @@ class DataConverterDialog(QDialog):
         if orientation == "col-wise":
             with contextlib.suppress(Exception):  # noqa: BLE001
                 idx = df.columns[0]
-                is_wl_row = df[idx].apply(_is_wavelength_value)
+                is_wl_row = pd.Series(_wavelength_mask(df[idx]), index=df.index)
                 props = df[~is_wl_row].set_index(idx).T
                 df = props.apply(pd.to_numeric, errors="coerce")
                 wl_cols = []

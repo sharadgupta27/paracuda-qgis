@@ -30,10 +30,13 @@ from ..preprocessing.data_processing import (
     normalize_resample_method, handle_missing_data, remove_target_outliers,
     calculate_statistics, calculate_confidence_interval, estimate_fwhms_from_grid,
     MISSING_DATA_METHODS, TARGET_OUTLIER_METHODS, ensure_msc_reference,
+    ensure_grid_kwargs, training_row_indices, normalize_preprocess_method,
+    FITTED_PREPROCESS_METHODS,
 )
 from ..models.model_training import (
     create_model, optimize_components_parallel, parse_parameter_value,
-    clamp_n_components,
+    clamp_n_components, make_pcr_estimator, full_spectrum_estimator,
+    predict_full_spectrum,
 )
 from ..models.hyperparameter_tuning import (
     tune_hyperparameters, format_params, format_search_space, search_space_table,
@@ -43,7 +46,14 @@ from ..models.batch_processing import (
     suggest_best_model, assess_overfitting, compute_rpd, compute_nrmsep,
     rpd_quality,
 )
-from ..validation.cross_validation import perform_cross_validation, cv_derived_metrics
+from ..validation.cross_validation import (perform_cross_validation, cv_derived_metrics,
+                                          format_cv_line)
+from ..validation.uncertainty import (
+    run_uncertainty_analysis, report_lines as unc_report_lines,
+    write_uncertainty_sheets, normalize_settings as unc_normalize_settings,
+    cv_folds_for as unc_cv_folds_for, SHORT_NAMES as UNC_SHORT,
+)
+from ..validation.uncertainty_plots import training_figures as unc_training_figures
 from ..preprocessing.compositional import (
     forward as comp_forward, inverse as comp_inverse, close as comp_close,
 )
@@ -102,6 +112,8 @@ class RunContext:
         self.auto_select_best = False
         self.find_best = False
         self.comp_transform = "None"
+        # uncertainty analysis settings (validation.uncertainty.normalize_settings)
+        self.uncertainty = unc_normalize_settings({'enabled': False})
         # runtime (set by setup_filtering)
         self.filtered_wavelengths = None
         self.new_wavelengths = None
@@ -177,8 +189,9 @@ class RunContext:
             model_name, base_params, X_train_scaled, y_train_scaled,
             n_trials=n_trials, n_cores=max(1, self.n_cores), cv_folds=cv_folds)
         if best_params:
+            # Optuna scores the STANDARDISED target: a fraction of the SD.
             self.status(f"  ✔ Best hyperparameters [{format_params(best_params)}] "
-                        f"(inner-CV RMSE={best_rmse:.4f})")
+                        f"(inner-CV RMSE = {best_rmse:.4f} × SD of the property)")
         else:
             self.status(f"  ↳ Tuning skipped: {msg}")
         return best_params, best_rmse
@@ -265,8 +278,12 @@ def _resolve_params(ctx, model_name):
 
 def train_one(ctx: RunContext, property_name, model_name, progress_base,
               progress_range, override_preprocess=None,
-              override_preprocess_kwargs=None, tune=False):
-    """Train one property×model combination - port of run_single_model_analysis."""
+              override_preprocess_kwargs=None, tune=False, uncertainty=True):
+    """Train one property×model combination - port of run_single_model_analysis.
+
+    ``uncertainty`` runs the uncertainty analysis when it is enabled; the
+    best-preprocessing screening fits pass False and only the winner is analysed.
+    """
     try:
         test_size = ctx.test_size
         n_cores = ctx.n_cores
@@ -298,7 +315,9 @@ def train_one(ctx: RunContext, property_name, model_name, progress_base,
         active_preprocess = (override_preprocess if override_preprocess is not None
                              else ctx.preprocess)
         if override_preprocess_kwargs is not None:
-            preprocess_kwargs = override_preprocess_kwargs
+            # Copy: the fitted entries (MSC reference, band grid) added below
+            # belong to THIS run and must not leak into the caller's dict.
+            preprocess_kwargs = dict(override_preprocess_kwargs)
         elif active_preprocess == ctx.preprocess:
             preprocess_kwargs = dict(ctx.preprocess_kwargs)
         else:
@@ -306,18 +325,30 @@ def train_one(ctx: RunContext, property_name, model_name, progress_base,
 
         # Multiplicative Scatter Correction is fitted on the training spectra, so
         # capture the reference into the kwargs that get saved with the model.
-        ensure_msc_reference(X, active_preprocess, preprocess_kwargs)
+        # Spectra on the model grid BEFORE preprocessing (noise propagation).
+        X_raw = np.asarray(X, dtype=float).copy()
+        ensure_grid_kwargs(active_preprocess, preprocess_kwargs, current_wavelengths)
+        ensure_msc_reference(
+            X, active_preprocess, preprocess_kwargs,
+            fit_rows=_preprocess_fit_rows(ctx, y, test_size, active_preprocess,
+                                          property_name))
         if active_preprocess == "Spectral Outlier Removal":
             X, outlier_mask = preprocess_spectra(X, active_preprocess, **preprocess_kwargs)
             y = y[outlier_mask]
+            X_raw = X_raw[outlier_mask]
         else:
             X = preprocess_spectra(X, active_preprocess, **preprocess_kwargs)
         X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
 
-        X, y = ctx.apply_target_outlier_removal(X, y, property_name=property_name)
+        # The raw spectra ride along as extra columns so rows stay aligned.
+        n_feat = X.shape[1]
+        X_both, y = ctx.apply_target_outlier_removal(
+            np.hstack([X, X_raw]), y, property_name=property_name)
+        X, X_raw = X_both[:, :n_feat], X_both[:, n_feat:]
 
-        X_train, X_test, y_train, y_test = train_test_split(
-            X, y, test_size=test_size, random_state=42)
+        # Same permutation for the raw array (depends only on n / test_size / seed).
+        X_train, X_test, y_train, y_test, X_raw_train, X_raw_test = train_test_split(
+            X, y, X_raw, test_size=test_size, random_state=42)
 
         scaler_X = StandardScaler()
         scaler_y = StandardScaler()
@@ -327,15 +358,15 @@ def train_one(ctx: RunContext, property_name, model_name, progress_base,
         X_train_scaled = scaler_X.transform(X_train)
         X_test_scaled = scaler_X.transform(X_test)
         y_train_scaled = scaler_y.fit_transform(y_train.reshape(-1, 1)).ravel()
-        y_test_scaled = scaler_y.transform(y_test.reshape(-1, 1)).ravel()
 
         ctx.progress(progress_base + progress_range * 0.4, f"Training {model_name}...")
         params = _resolve_params(ctx, model_name)
 
         if ctx.optimize_components and model_name == "PLS-R":
             max_components = min(50, X_train.shape[1], X_train.shape[0] - 1)
+            # Chosen by CV on the training set - never on the test set.
             optimal_components, _, _, _ = optimize_components_parallel(
-                X_train_scaled, y_train_scaled, X_test_scaled, y_test_scaled,
+                X_train_scaled, y_train_scaled,
                 model_name, max_components, scaler_y, n_cores)
             if optimal_components is not None:
                 params['n_components'] = optimal_components
@@ -385,13 +416,15 @@ def train_one(ctx: RunContext, property_name, model_name, progress_base,
         confidence_intervals = calculate_confidence_interval(y_test, y_pred, confidence=0.95)
 
         correlations = _feature_correlations(
-            model_name, trained_model, X, scaler_X, scaler_y)
+            model_name, trained_model, X, scaler_X, scaler_y, pca_component)
 
         cv_results = None
         if ctx.cv_strategy != "None":
             (cv_rmse_scores, cv_r2_scores, cv_rmse_mean, cv_r2_mean,
              cv_rmse_std, cv_r2_std) = perform_cross_validation(
-                X_train_scaled, y_train_scaled, trained_model,
+                X_train_scaled, y_train_scaled,
+                # PCA models are refitted as PCA → regression on each fold.
+                full_spectrum_estimator(trained_model, pca_component),
                 ctx.cv_strategy, ctx.cv_params, scaler_y, n_cores)
             cv_results = {
                 'strategy': ctx.cv_strategy, 'cv_rmse_scores': cv_rmse_scores,
@@ -407,6 +440,13 @@ def train_one(ctx: RunContext, property_name, model_name, progress_base,
         if assessment['flag']:
             ctx.status(f"⚠ WARNING: Overfitting detected for {model_name} "
                        f"[{assessment['severity']}] - {'; '.join(assessment['reasons'])}")
+
+        unc_result = None
+        if uncertainty:
+            unc_result = compute_uncertainty(
+                ctx, trained_model, pca_component, scaler_X, scaler_y,
+                X_train_scaled, y_train, X_test_scaled, y_test, X_raw_train, X_raw_test,
+                active_preprocess, preprocess_kwargs, model_name, property_name)
 
         return {
             'y_test': y_test, 'y_pred': y_pred, 'test_r2': test_r2,
@@ -426,13 +466,90 @@ def train_one(ctx: RunContext, property_name, model_name, progress_base,
             'hyperparameter_search_space': search_space, 'cv_results': cv_results,
             'preprocessing': active_preprocess, 'preprocessing_kwargs': preprocess_kwargs,
             'model_type': model_name, 'property_name': property_name,
+            'uncertainty': unc_result,
         }
     except Exception as e:  # noqa: BLE001
         ctx.status(f"Error in {model_name}: {e}")
         return None
 
 
-def _feature_correlations(model_name, trained_model, X, scaler_X, scaler_y):
+def compute_uncertainty(ctx, model, pca_component, scaler_X, scaler_y, X_train_s, y_train,
+                        X_test_s, y_test, X_raw_train, X_raw_test, preprocessing,
+                        preprocessing_kwargs, model_name, property_name):
+    """Run the shared uncertainty analysis for one trained model; log it.
+
+    Never raises - a failed analysis is reported and the model run continues.
+    """
+    st = dict(ctx.uncertainty or {})
+    if not st.get('enabled'):
+        return None
+    if not st.get('methods'):
+        ctx.status("  ↳ Uncertainty analysis enabled but no method selected.")
+        return None
+    st['cv_folds'] = unc_cv_folds_for(ctx.cv_strategy, ctx.cv_params, len(y_train))
+    ctx.status(f"\n⊕ Uncertainty analysis for {model_name} - {property_name} "
+               f"({', '.join(UNC_SHORT[m] for m in st['methods'])})")
+    try:
+        res = run_uncertainty_analysis(
+            model, scaler_X, scaler_y, X_train_s, y_train, X_test_s, y_test,
+            pca_component=pca_component, model_type=model_name,
+            X_train_raw=X_raw_train, X_test_raw=X_raw_test,
+            preprocessing=preprocessing, preprocessing_kwargs=preprocessing_kwargs,
+            settings=st, n_jobs=ctx.n_cores, status=ctx.status)
+    except Exception as e:  # noqa: BLE001
+        ctx.status(f"  ⚠ Uncertainty analysis failed: {e}")
+        return None
+    for line in unc_report_lines(res, f"{model_name} - {property_name}"):
+        ctx.status(line)
+    return res
+
+
+def unc_sheet_prefix(model_name):
+    """Short, unique, sheet-safe prefix for a model's uncertainty sheets."""
+    tuned = "(Tuned)" in str(model_name)
+    base = str(model_name).replace("(Tuned)", "").replace(" ", "").strip()
+    return (base[:9] + "T" if tuned else base[:10]) + "_"
+
+
+def export_uncertainty(ctx, res, property_name, model_name, excel_path=None, pdf=None,
+                       prefix='', plots='all'):
+    """Excel sheets + PDF pages + Visualization-tab figures for one analysis."""
+    if not res:
+        return
+    if excel_path:
+        try:
+            write_uncertainty_sheets(excel_path, res, prefix=prefix)
+            ctx.status(f"  ✔ Uncertainty tables added to {os.path.basename(excel_path)}")
+        except Exception as e:  # noqa: BLE001
+            ctx.status(f"  ⚠ Could not write uncertainty sheets: {e}")
+    try:
+        figs = unc_training_figures(res, property_name, model_name)
+    except Exception as e:  # noqa: BLE001
+        ctx.status(f"  ⚠ Could not build uncertainty figures: {e}")
+        return
+    if pdf is not None:
+        for _t, f in figs:
+            pdf.savefig(f, bbox_inches='tight')
+    key = {"Uncertainty summary", "Coverage", "Reliability", "Intervals (Test (independent))"}
+    for title, f in figs:
+        if plots == 'all' or (plots == 'key' and title in key):
+            ctx.plot(f"{model_name} - {property_name} - Uncertainty: {title}", f)
+
+
+def _preprocess_fit_rows(ctx, y, test_size, method, property_name=None):
+    """Training-split rows a fitted preprocessing transform (MSC) may learn
+    from; mirrors target-outlier removal + train_test_split(random_state=42)."""
+    if normalize_preprocess_method(method) not in FITTED_PREPROCESS_METHODS:
+        return None
+    y = np.asarray(y)
+    idx = np.arange(len(y), dtype=float)[:, None]
+    kept, _ = ctx.apply_target_outlier_removal(idx, y, property_name=property_name)
+    kept = kept[:, 0].astype(int)
+    return kept[training_row_indices(len(kept), test_size)]
+
+
+def _feature_correlations(model_name, trained_model, X, scaler_X, scaler_y,
+                          pca_component=None):
     """Coefficient-based (linear) or prediction-correlation feature importance."""
     correlations = None
     if model_name in ('PLS-R', 'Ridge', 'Lasso', 'Elastic Net'):
@@ -443,7 +560,9 @@ def _feature_correlations(model_name, trained_model, X, scaler_X, scaler_y):
             if max_abs > 0:
                 correlations = correlations / max_abs
     if correlations is None:
-        full_pred = trained_model.predict(scaler_X.transform(X))
+        # PCA models predict from the PCA scores, not the raw scaled spectra.
+        full_pred = predict_full_spectrum(trained_model, scaler_X.transform(X),
+                                          pca_component)
         if getattr(full_pred, 'ndim', 1) > 1:
             full_pred = full_pred.ravel()
         full_pred_unscaled = scaler_y.inverse_transform(full_pred.reshape(-1, 1)).ravel()
@@ -490,7 +609,7 @@ def run_best_preprocessing(ctx: RunContext, property_name, models_to_run,
             base = progress_base + (idx - 1) / n_combos * progress_span
             result = train_one(ctx, property_name, model_name, base,
                                progress_span / n_combos, override_preprocess=pp,
-                               override_preprocess_kwargs=pp_kwargs)
+                               override_preprocess_kwargs=pp_kwargs, uncertainty=False)
             if result:
                 r2 = result.get('test_r2', float('-inf'))
                 rmse = result.get('test_rmse', float('inf'))
@@ -600,6 +719,8 @@ def run_single(ctx: RunContext, output_path: str) -> None:
             pdf.savefig(fig_train, bbox_inches='tight')
             pdf.savefig(fig, bbox_inches='tight')
             pdf.savefig(fig_imp, bbox_inches='tight')
+            export_uncertainty(ctx, result.get('uncertainty'), prop, model_type,
+                               excel_path=output_path, pdf=pdf)
         ctx.status(f"Plots saved to {pdf_path}")
     except Exception as e:  # noqa: BLE001
         ctx.status(f"  ⚠ PDF plot export failed: {e}")
@@ -657,6 +778,14 @@ def run_batch(ctx: RunContext, output_folder: str) -> None:
                 dataset_label="Training Data")
             ctx.plot(f"{name} (Train)", fig_tr)
             ctx.status(f"Results saved: {os.path.basename(fpath)}")
+            if result.get('uncertainty'):
+                try:
+                    with PdfPages(os.path.splitext(fpath)[0] + "_uncertainty.pdf") as pdf:
+                        export_uncertainty(ctx, result['uncertainty'], prop,
+                                           f"{best_model} ({best_pp})", excel_path=fpath,
+                                           pdf=pdf, prefix=unc_sheet_prefix(best_model))
+                except Exception as e:  # noqa: BLE001
+                    ctx.status(f"  ⚠ Uncertainty export failed: {e}")
             if len(properties) == 1:
                 ctx.save_state = _make_save_state(ctx, result, timestamp)
         ctx.progress(100, "Best-preprocessing search complete!")
@@ -753,6 +882,9 @@ def run_batch(ctx: RunContext, output_folder: str) -> None:
                                                 res['wavelengths'], prop,
                                                 res.get('correlations')),
                                 bbox_inches='tight')
+                    export_uncertainty(ctx, res.get('uncertainty'), prop, model_name,
+                                       excel_path=fpath, pdf=pdf,
+                                       prefix=unc_sheet_prefix(model_name), plots='key')
             ctx.status(f"Plots saved: {os.path.basename(pdf_path)}")
         except Exception as e:  # noqa: BLE001
             ctx.status(f"  ⚠ PDF export failed: {e}")
@@ -811,8 +943,8 @@ def _report_metrics(ctx, result):
                    f"{'; '.join(result['overfitting_reasons'])}")
     cv = result.get('cv_results')
     if cv:
-        ctx.status(f"CV R² = {cv['r2_mean']:.3f} ± {cv['r2_std']:.3f}")
-        ctx.status(f"CV RMSE = {cv['rmse_mean']:.3f} ± {cv['rmse_std']:.3f}")
+        ctx.status(format_cv_line("CV R²", cv['r2_mean'], cv['r2_std']))
+        ctx.status(format_cv_line("CV RMSE", cv['rmse_mean'], cv['rmse_std']))
         if cv.get('cv_rpd') is not None:
             ctx.status(f"CV RPD = {cv['cv_rpd']:.3f}, "
                        f"CV nRMSEP = {cv.get('cv_nrmsep', float('nan')):.2f}% of range")
@@ -878,7 +1010,13 @@ def run_compositional(ctx: RunContext, output_path: str) -> None:
                              srf_table=ctx.srf_table)
     pp_method = ctx.preprocess
     pp_kwargs = dict(ctx.preprocess_kwargs)
-    ensure_msc_reference(X, pp_method, pp_kwargs)
+    ensure_grid_kwargs(pp_method, pp_kwargs,
+                       ctx.new_wavelengths if ctx.new_wavelengths is not None
+                       else ctx.filtered_wavelengths)
+    # The split below is train_test_split(random_state=42) on these rows, so the
+    # MSC reference is fitted on the training rows only.
+    ensure_msc_reference(X, pp_method, pp_kwargs,
+                         fit_rows=training_row_indices(len(X), ctx.test_size))
     if pp_method == "Spectral Outlier Removal":
         X, omask = preprocess_spectra(X, pp_method, **pp_kwargs)
         Y = Y[omask]
@@ -905,6 +1043,9 @@ def run_compositional(ctx: RunContext, output_path: str) -> None:
         ctx.progress(10 + 70 * j / max(k, 1), f"Training coordinate {j + 1}/{k}…")
         sy = StandardScaler().fit(Ztr[:, j:j + 1])
         mdl = create_model(ctx.model_type, params, ctx.n_cores)
+        if ctx.model_type == "PCA":
+            # A bare PCA cannot predict; refit it as PCA → regression.
+            mdl = make_pcr_estimator(mdl)
         mdl = clamp_n_components(mdl, Xtr_s.shape[0], Xtr_s.shape[1])
         mdl.fit(Xtr_s, sy.transform(Ztr[:, j:j + 1]).ravel())
         zp = np.asarray(mdl.predict(Xte_s)).ravel()
@@ -994,4 +1135,7 @@ def _make_save_state(ctx, result, timestamp):
         'selected_property': result['property_name'],
         'timestamp': timestamp,
         'input_filename': ctx.input_filename,
+        # Fitted interval model (desktop-compatible key) for tabular / image
+        # prediction uncertainty; None when the analysis was off.
+        'uncertainty': (result.get('uncertainty') or {}).get('predictor'),
     }

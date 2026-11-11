@@ -83,6 +83,13 @@ class ParacudaPanel(_DockBase):
 
         self.setMinimumWidth(760)
 
+        # Hover help for every control (shared texts: utils/tooltips.py).
+        from . import tooltips_qt
+        tooltips_qt.install(self)
+        # A caption that sits in another container than its control.
+        from ..utils.tooltips import TIPS
+        self.wizard.combo_binning.setToolTip(tooltips_qt._rich(TIPS["Binning"]))
+
         # First-run: auto-install any missing Python dependencies (deferred so the
         # panel is visible first). Runs once - once installed there's nothing to do.
         QTimer.singleShot(1200, self._maybe_bootstrap_deps)

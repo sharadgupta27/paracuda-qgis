@@ -103,7 +103,9 @@ Tree/boosting models, the neural network and Gaussian Process use
 - Parameters: `n_components` - clamped to 1…50, and further capped to
   min(n_samples, n_features) so it can never exceed the data's rank.
 - Tick "Optimize components" to scan component counts in parallel and keep
-  the best-scoring value.
+  the value with the lowest cross-validated error (RMSECV) on the TRAINING
+  set.  The test set plays no part in the choice, so the reported test
+  metrics stay independent.
 
 **PCA (Principal Component Regression)**
 - Best for: decorrelating bands before a linear fit.
@@ -454,8 +456,13 @@ Divides each spectrum by its upper convex hull, normalising absorption depth
 onto a 0-1 scale so features can be compared between samples of different
 overall brightness.
 
-- Implementation: a running forward/backward maximum builds the hull, then
-  `spectrum / (hull + 1e-10)` (the epsilon prevents division by zero).
+- Implementation: the upper convex hull of each spectrum is built over the
+  wavelength axis (vectorised monotone chain), interpolated between its
+  vertices, and the spectrum is divided by it - so the hull touches the
+  spectrum at its local maxima and absorption features drop below 1.
+- Models saved by earlier versions used a running-maximum envelope that
+  reduced to dividing by the spectrum's maximum; such models are recognised on
+  load and keep receiving that transform, so their predictions do not change.
 - Use for: reflectance spectroscopy where you care about *absorption depth*
   (clay OH features near 2200 nm, carbonate near 2340 nm).
 - Good for: isolating absorption bands; removing brightness/albedo effects.
@@ -463,7 +470,9 @@ overall brightness.
 ────────────────────────────────────────────────────────────
 **4. First Derivative**
 ────────────────────────────────────────────────────────────
-`np.gradient` along the band axis.
+`np.gradient` along the wavelength axis (per nm, using the model's actual
+band positions, so non-uniform grids and gaps left by excluded ranges are
+differentiated over their true width).
 
 - Removes additive baseline shifts (constant offsets vanish).
 - Enhances slope changes and shoulder features.
@@ -473,7 +482,7 @@ overall brightness.
 ────────────────────────────────────────────────────────────
 **5. Second Derivative**
 ────────────────────────────────────────────────────────────
-`np.gradient` applied twice.
+`np.gradient` applied twice along the wavelength axis (per nm²).
 
 - Removes linear baselines (both offset and slope vanish).
 - Sharpens and separates overlapping peaks; absorption minima become clear.
@@ -627,12 +636,17 @@ Cross-validation tests how well your model generalizes to unseen data.
 - Leaves one sample out for testing
 - Trains on all other samples
 - Repeats for each sample
+- A one-sample fold has no R², so the reported CV RMSE and R² are POOLED over
+  all out-of-fold predictions (RMSECV = sqrt(PRESS / n), Q²); no ± spread is
+  shown
 - **Use when:** Small datasets (<50 samples)
 - **Warning:** Computationally expensive for large datasets
 
 **Leave-P-Out**
 - Leaves P samples out for testing
-- More thorough than LOO
+- More thorough than LOO; headline RMSE / R² are pooled over every fold
+- The number of splits is C(n, P) (161 700 for n = 100, P = 3), so beyond
+  1000 splits a reproducible random sample of 1000 P-subsets is evaluated
 - **Use when:** You want rigorous validation with small datasets
 - **Warning:** Very computationally intensive
 
@@ -1521,7 +1535,9 @@ and aren't an artefact of chance, data leakage, or random correlation.
 - Randomly shuffles the target property labels many times (e.g. 200 permutations)
 - Trains PLS-R model on each shuffled version and records CV R²
 - Compares the observed (real) R² against the distribution of shuffled R² values
-- p-value = proportion of permuted R² values ≥ observed R²
+- p-value = (b + 1) / (m + 1), where b of the m permuted R² values reach the
+  observed R² (Phipson & Smyth 2010) - never exactly 0, since a finite number
+  of permutations cannot prove p = 0
 - p < 0.05 → model is statistically significant
 - Result shown as histogram with observed R² marked in red
 - **Save**: saves permuted scores Excel + plot PNG

@@ -125,25 +125,62 @@ def _is_wavelength_value(val):
     return False
 
 
+# Shortest wavelength accepted on a micrometre grid (UV/VIS edge, 0.2 µm).
+_UM_GRID_MIN = 0.2
+
+
+def _um_grid_mask(values):
+    """Which entries of *values* belong to a MICROMETRE wavelength grid.
+
+    On its own a value <= 1 is indistinguishable from a reflectance, which is
+    why :func:`_is_wavelength_value` rejects it - but that also discarded every
+    sub-micrometre band of a µm file (the whole 0.35-1.0 µm VNIR range).  A
+    value is therefore accepted here when the numeric entries in
+    (0.2, 25] µm form a strictly monotonic run of at least 5 values and none of
+    the values lies in the nanometre range: a wavelength axis is ordered,
+    reflectance values are not.
+    """
+    vals = list(values)
+    nums = pd.to_numeric(pd.Series(vals, dtype=object), errors='coerce').to_numpy(dtype=float)
+    mask = np.zeros(len(vals), dtype=bool)
+    fin = np.isfinite(nums)
+    if np.any(fin & (nums >= _NM_MIN)):
+        return mask
+    cand = fin & (nums > _UM_GRID_MIN) & (nums <= _UM_MAX)
+    seq = nums[cand]
+    if seq.size >= 5:
+        d = np.diff(seq)
+        if np.all(d > 0) or np.all(d < 0):
+            mask = cand
+    return mask
+
+
+def _wavelength_mask(values):
+    """Per-entry wavelength test for a whole header row / label column:
+    :func:`_is_wavelength_value` plus sub-micrometre bands of a µm grid."""
+    vals = list(values)
+    base = np.array([_is_wavelength_value(v) for v in vals], dtype=bool)
+    return base | _um_grid_mask(vals) if len(vals) else base
+
+
 def _count_wavelength_like(series):
-    """Return fraction [0..1] of non-null values in *series* that pass _is_wavelength_value."""
+    """Return fraction [0..1] of non-null values in *series* that are wavelengths."""
     vals = series.dropna()
     if len(vals) == 0:
         return 0.0
-    hits = sum(1 for v in vals if _is_wavelength_value(v))
-    return hits / len(vals)
+    return float(_wavelength_mask(vals).mean())
 
 
 def _is_micrometer_series(series):
     """
-    Return True if all numeric values are in the um range (1.0 < v <= 14.5)
+    Return True if all numeric values are in the um range (0.2 < v <= 25)
     and none are in the nm range (>= 350).
     """
     nums = pd.to_numeric(series, errors='coerce').dropna()
     if len(nums) == 0:
         return False
     return (
-        bool((nums > 1.0).all())
+        bool((nums > _UM_GRID_MIN).all())
         and bool((nums <= _UM_MAX).all())
         and not bool((nums >= _NM_MIN).any())
     )
@@ -164,13 +201,9 @@ def _to_numeric_safe(v):
 
 def detect_wavelength_columns(df):
     """Return list of column names whose HEADER value looks like a wavelength."""
-    result = []
-    for col in df.columns:
-        with contextlib.suppress((ValueError, TypeError)):
-            v = float(str(col))
-            if _is_wavelength_value(v):
-                result.append(col)
-    return result
+    cols = list(df.columns)
+    mask = _wavelength_mask([str(c) for c in cols])
+    return [c for c, m in zip(cols, mask) if m]
 
 
 def detect_orientation(df):
@@ -205,7 +238,7 @@ def detect_orientation(df):
         )
         all_in_um = (
             len(wl_vals) >= 5
-            and all(_UM_MIN < v <= _UM_MAX for v in wl_vals)
+            and all(_UM_GRID_MIN < v <= _UM_MAX for v in wl_vals)
         )
         if all_in_um:
             notes.append(
@@ -234,7 +267,7 @@ def detect_orientation(df):
     if ratio >= 0.70 or tail_ratio >= 0.85:
         # Use only the numeric (wavelength-like) portion for um detection
         numeric_wl_vals = pd.to_numeric(
-            series_vals[series_vals.apply(_is_wavelength_value)], errors='coerce'
+            series_vals[_wavelength_mask(series_vals)], errors='coerce'
         ).dropna()
         unit_note = ""
         if _is_micrometer_series(numeric_wl_vals):
@@ -358,7 +391,7 @@ def convert_to_paracuda(df, orientation, wl_cols, name_col,
 
         try:
             # Split rows into spectral and property groups
-            is_wl_row = df[idx_col].apply(_is_wavelength_value)
+            is_wl_row = pd.Series(_wavelength_mask(df[idx_col]), index=df.index)
             df_wl     = df[is_wl_row].copy().reset_index(drop=True)
             df_prop   = df[~is_wl_row].copy().reset_index(drop=True)
 
@@ -473,15 +506,20 @@ def convert_to_paracuda(df, orientation, wl_cols, name_col,
 
     row_wise_um = (
         len(wl_floats) >= 5
-        and all(_UM_MIN < v <= _UM_MAX for v in wl_floats)
+        and all(_UM_GRID_MIN < v <= _UM_MAX for v in wl_floats)
     )
+    if wl_unit == 'nm':
+        row_wise_um = False
+    elif wl_unit == 'um':
+        row_wise_um = len(wl_floats) >= 1
     if row_wise_um:
         col_rename = {}
+        wl_set = set(str(c) for c in wl_cols)
         for old_c in df.columns:
+            if str(old_c) not in wl_set:
+                continue
             with contextlib.suppress((ValueError, TypeError)):
-                v = float(str(old_c))
-                if _UM_MIN < v <= _UM_MAX:
-                    col_rename[old_c] = round(v * 1000, 1)
+                col_rename[old_c] = round(float(str(old_c)) * 1000, 1)
         if col_rename:
             df      = df.rename(columns=col_rename)
             wl_cols = [col_rename.get(c, c) for c in wl_cols]
@@ -1794,7 +1832,7 @@ class ParacudaConverter(_TkBase):
         if orientation == 'col-wise':
             with contextlib.suppress(Exception):
                 idx = df.columns[0]
-                is_wl_row = df[idx].apply(_is_wavelength_value)
+                is_wl_row = pd.Series(_wavelength_mask(df[idx]), index=df.index)
                 props = df[~is_wl_row].set_index(idx).T
                 props = props.apply(pd.to_numeric, errors='coerce')
                 df, wl_cols = props, []
@@ -2043,9 +2081,10 @@ class ParacudaConverter(_TkBase):
             # For col-wise (transposed) files the soil property names are the
             # string values in the first column (rows that are NOT wavelengths).
             idx_col = df.columns[0]
+            wl_mask = _wavelength_mask(df[idx_col])
             self._prop_cols_detected = [
-                v for v in df[idx_col]
-                if pd.notna(v) and str(v).strip() and not _is_wavelength_value(v)
+                v for v, is_wl in zip(df[idx_col], wl_mask)
+                if pd.notna(v) and str(v).strip() and not is_wl
             ]
         else:
             self._prop_cols_detected = detect_property_columns(

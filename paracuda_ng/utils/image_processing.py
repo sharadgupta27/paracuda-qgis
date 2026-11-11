@@ -199,9 +199,10 @@ def read_geospatial_image(path):
         # ENVI band interleave (bil/bip/bsq) - rasterio's profile normalises this
         # away, so read it from the ENVI tags to preserve it on write.
         try:
-            interleave = src.tags(ns='ENVI').get('interleave')
+            src_tags_envi = dict(src.tags(ns='ENVI') or {})
         except Exception:
-            interleave = None
+            src_tags_envi = {}
+        interleave = src_tags_envi.get('interleave')
     if not interleave:
         hdr = _find_sidecar_hdr(path)
         if hdr:
@@ -228,6 +229,17 @@ def read_geospatial_image(path):
     if fwhm is not None and len(fwhm) != n_bands:
         fwhm = None
 
+    # Everything downstream works in nanometres: convert micrometre headers
+    # (ENVI "wavelength units = Micrometers", EMIT/PRISMA-style µm grids).
+    units_in = units
+    wl, fwhm, units = _wavelengths_to_nm(wl, fwhm, units)
+
+    # ENVI "reflectance scale factor" (e.g. 10000): stored value / factor =
+    # reflectance.  Only used when no explicit gain/offset was found.
+    refl_scale = None
+    if not gain:
+        refl_scale = _reflectance_scale_factor(src_tags_envi, path)
+
     # ── No-data → NaN (on the RAW sentinel, before any scaling) ───────────
     # float32 keeps a full image cube at half the footprint of float64
     # (a 1195×1150×224 EnMAP cube is 1.2 GiB vs 2.4 GiB) - ample precision for
@@ -253,12 +265,61 @@ def read_geospatial_image(path):
             data *= g[:, None, None]
             data += o[:, None, None]
             gain_applied = True
+    if not gain_applied and refl_scale:
+        data /= np.float32(refl_scale)
+        g = np.full(n_bands, 1.0 / refl_scale, dtype='float32')
+        gain_applied = True
 
-    info = {'driver': driver, 'wavelength_units': units, 'bands': n_bands,
+    info = {'driver': driver, 'wavelength_units': units,
+            'wavelength_units_original': units_in, 'bands': n_bands,
             'interleave': (str(interleave).lower() if interleave else None),
             'nodata': nodata_raw, 'gain_applied': gain_applied,
-            'gain': (list(g) if gain_applied else None)}
+            'gain': (list(g) if gain_applied else None),
+            'reflectance_scale_factor': refl_scale}
     return data, profile, wl, fwhm, info
+
+
+def _wavelengths_to_nm(wl, fwhm, units):
+    """Return ``(wl_nm, fwhm_nm, 'nm')`` - converting micrometres to nanometres.
+
+    Uses the header's unit when it names one; otherwise falls back to the same
+    magnitude heuristic as tabular data (max ≤ 25 → µm, see
+    ``detect_wavelength_unit``).  Wavenumber or unknown non-length units are
+    left untouched.
+    """
+    if not wl:
+        return wl, fwhm, units
+    u = str(units or '').strip().lower().replace('µ', 'u').replace('μ', 'u')
+    if u in ('nm', 'nanometer', 'nanometers', 'nanometre', 'nanometres'):
+        return wl, fwhm, 'nm'
+    is_um = u in ('um', 'micron', 'microns', 'micrometer', 'micrometers',
+                  'micrometre', 'micrometres')
+    if not u or u == 'unknown':
+        is_um = max(float(w) for w in wl) <= 25.0
+    if not is_um:
+        return wl, fwhm, units
+    wl_nm = [float(w) * 1000.0 for w in wl]
+    fw_nm = None if fwhm is None else [float(f) * 1000.0 for f in fwhm]
+    return wl_nm, fw_nm, 'nm'
+
+
+def _reflectance_scale_factor(envi_tags, path):
+    """ENVI ``reflectance scale factor`` from the dataset tags or sidecar .hdr
+    (``None`` when absent, non-positive or 1)."""
+    raw = None
+    for key in ('reflectance scale factor', 'reflectance_scale_factor'):
+        if envi_tags and envi_tags.get(key):
+            raw = envi_tags.get(key)
+            break
+    if raw is None:
+        hdr = _find_sidecar_hdr(path)
+        if hdr:
+            raw = parse_envi_header(hdr).get('reflectance scale factor')
+    try:
+        v = float(str(raw).strip().strip('{}'))
+    except (TypeError, ValueError):
+        return None
+    return v if np.isfinite(v) and v > 0 and v != 1.0 else None
 
 def process_image_for_prediction(image_data, wavelengths, preprocessing_method,
                                 scaler_X, filtered_wavelengths, new_wavelengths=None,
@@ -267,7 +328,7 @@ def process_image_for_prediction(image_data, wavelengths, preprocessing_method,
                                 mask_background=True, saturation=1.0e6,
                                 return_cube=True, chunk_pixels=100_000,
                                 min_band_valid_frac=0.5, min_pixel_valid_frac=0.5,
-                                resample=True, predict_fn=None):
+                                resample=True, predict_fn=None, predict_fn_raw=False):
     """Process an image cube into the model's scaled input, aligned to the model's
     band grid, and flag background / no-data pixels so they are not predicted.
 
@@ -300,14 +361,20 @@ def process_image_for_prediction(image_data, wavelengths, preprocessing_method,
         chunk_pixels: pixels per processing block.
         predict_fn: optional callable mapping a scaled ``(n_chunk, features)``
             block to a ``(n_chunk,)`` prediction vector (in the final output
-            units - the caller wraps PCA/​model.predict/​inverse-transform).
+            units - the caller wraps PCA/model.predict/inverse-transform).
             When given, predictions are computed *inside* the chunk loop and only
             a single ``(n_px,)`` float32 vector is kept, instead of the full
             ``(n_px, features)`` scaled matrix.  This is essential for large
             scenes: a 13.4 M-pixel × 1787-band scaled matrix alone is ~89 GiB,
             whereas the prediction vector is ~54 MB.  The first element of the
             returned tuple is then the prediction vector rather than the scaled
-            matrix.
+            matrix.  ``predict_fn`` may also return a ``(n_chunk, k)`` block
+            (e.g. prediction + per-pixel uncertainty bands); the first element
+            is then an ``(n_px, k)`` float32 array.
+        predict_fn_raw: when True, ``predict_fn`` is called as
+            ``predict_fn(scaled_block, raw_block)`` where ``raw_block`` is the
+            spectra on the model grid *before* preprocessing - needed to
+            propagate radiometric noise through the preprocessing chain.
 
     Returns:
         (scaled_data_or_predictions, original_shape, valid_mask, resampled_cube,
@@ -338,6 +405,11 @@ def process_image_for_prediction(image_data, wavelengths, preprocessing_method,
         tgt_lo, tgt_hi = float(target_wl.min()), float(target_wl.max())
         flat = image_data.reshape(original_shape[0], -1)     # (B, n_px) view
         B, n_px = flat.shape
+        if wl_arr.size != B:
+            raise Exception(
+                f"{wl_arr.size} wavelengths were supplied for an image with {B} "
+                f"bands - the band positions are unknown, so the image cannot be "
+                f"aligned to the model grid.")
 
         # ── Identify background pixels and BAD BANDS (band-wise, memory-light) ─
         # Real image scenes carry (a) no-data/border pixels that are fill
@@ -392,34 +464,7 @@ def process_image_for_prediction(image_data, wavelengths, preprocessing_method,
                             "model's training wavelength range.")
         source_wavelengths = [float(wavelengths[i]) for i in wavelength_indices]
 
-        # (pixels, kept-good-bands) as the single full-size float32 working copy.
-        src = np.ascontiguousarray(flat[wavelength_indices].T, dtype='float32')
-        if nd is not None:
-            src[src == nd] = np.nan
-
-        # ── Per-pixel validity on the kept bands ─────────────────────────────
-        finite = np.isfinite(src)
-        finite_frac = finite.mean(axis=1)
-        valid = finite_frac >= min_pixel_valid_frac
-        if mask_background:
-            # positive-signal & saturation tested on finite values only
-            tmp = np.where(finite, src, 0.0)
-            valid &= np.any(tmp > 0, axis=1)                    # drop all-zero/negative
-            valid &= np.all(np.abs(tmp) < saturation, axis=1)   # drop saturated/extreme
-
-        # ── Fill residual sparse NaNs in kept bands so resampling never breaks ─
-        # After dropping whole bad bands, any leftover NaN is a rare per-pixel
-        # dropout; fill it with that pixel's own mean reflectance (cheap,
-        # vectorised, and harmless since invalid pixels are zeroed next).
-        nan_mask = ~finite
-        if nan_mask.any():
-            # Per-pixel mean of the finite bands (0 where a pixel has none),
-            # computed without nanmean to avoid its empty-slice warning.
-            finite_n = finite.sum(axis=1)
-            row_mean = (np.where(finite, src, 0.0).sum(axis=1)
-                        / np.maximum(finite_n, 1))
-            src[nan_mask] = np.repeat(row_mean, nan_mask.sum(axis=1))
-        src[~valid] = 0.0
+        sel_idx = np.asarray(wavelength_indices, dtype=np.intp)
 
         # ── Resample→preprocess→scale in pixel chunks ─────────────────────────
         # ``resample=False`` (user asserts the image is already on the model's
@@ -443,41 +488,73 @@ def process_image_for_prediction(image_data, wavelengths, preprocessing_method,
         out_wl = np.asarray(target_wl if do_resample else source_wavelengths,
                             dtype=float)
         n_out = len(out_wl)
-        cube = np.empty((n_px, n_out), dtype='float32') if return_cube else None
+        cube = np.full((n_px, n_out), np.nan, dtype='float32') if return_cube else None
+        valid = np.zeros(n_px, dtype=bool)
         # With ``predict_fn`` we keep only the (n_px,) prediction vector; without
         # it we accumulate the full (n_px, features) scaled matrix (its width is
-        # fixed by the first chunk).
+        # fixed by the first chunk).  Background rows stay NaN in both.
         scaled_out = None
         predictions = None
+
+        # 'Spectral Outlier Removal' is a training-time ROW filter: applying it
+        # to pixel blocks would drop pixels and misalign every output (the
+        # tabular and uncertainty paths skip it for the same reason).
+        apply_pp = preprocessing_method not in (None, "", "No Preprocessing",
+                                                "Spectral Outlier Removal")
 
         step = max(1, int(chunk_pixels))
         for s in range(0, n_px, step):
             e = min(s + step, n_px)
-            block = src[s:e].astype('float64')
+            # Only this chunk of the kept bands is copied - the per-pixel
+            # validity test and gap fill run here rather than on full-scene
+            # temporaries (each of which was the size of the whole cube).
+            block = np.asarray(flat[sel_idx, s:e], dtype='float64').T   # (m, kept)
+            if nd is not None:
+                block[block == nd] = np.nan
+            finite = np.isfinite(block)
+            ok = finite.mean(axis=1) >= min_pixel_valid_frac
+            if mask_background:
+                tmp = np.where(finite, block, 0.0)
+                ok &= np.any(tmp > 0, axis=1)                    # drop all-zero/negative
+                ok &= np.all(np.abs(tmp) < saturation, axis=1)   # drop saturated/extreme
+            valid[s:e] = ok
+            if not ok.any():
+                continue
+            rows = np.nonzero(ok)[0]
+            block = block[rows]
+            fin = finite[rows]
+            # Fill residual sparse NaNs (rare per-pixel dropouts in kept bands)
+            # with that pixel's own mean so resampling never breaks.
+            if not fin.all():
+                cnt = fin.sum(axis=1)
+                row_mean = np.where(fin, block, 0.0).sum(axis=1) / np.maximum(cnt, 1)
+                block = np.where(fin, block, row_mean[:, None])
             if do_resample:
                 block = resample_spectra(block, source_wavelengths, target_wl,
                                          method=resample_method, fwhms=target_fwhms,
                                          srf_table=srf_table)
             if cube is not None:
-                cube[s:e] = block
-            if preprocessing_method == "Spectral Outlier Removal":
-                block, _ = preprocess_spectra(block, preprocessing_method, **preprocess_kwargs)
-            else:
+                cube[s + rows] = block
+            raw_block = block if predict_fn_raw else None
+            if apply_pp:
                 block = preprocess_spectra(block, preprocessing_method, **preprocess_kwargs)
             block = scaler_X.transform(block)
             if predict_fn is not None:
-                pr = np.asarray(predict_fn(block), dtype='float32').ravel()
+                pr = np.asarray(predict_fn(block, raw_block) if predict_fn_raw
+                                else predict_fn(block), dtype='float32')
+                if pr.ndim != 2 or pr.shape[1] == 1:
+                    pr = pr.ravel()
                 if predictions is None:
-                    predictions = np.empty(n_px, dtype='float32')
-                predictions[s:e] = pr
+                    predictions = np.full((n_px,) + pr.shape[1:], np.nan, dtype='float32')
+                predictions[s + rows] = pr
             else:
                 if scaled_out is None:
-                    scaled_out = np.empty((n_px, block.shape[1]), dtype='float32')
-                scaled_out[s:e] = block
+                    scaled_out = np.full((n_px, block.shape[1]), np.nan, dtype='float32')
+                scaled_out[s + rows] = block
 
-        # Reflectance on the model grid for validation export (NaN at background).
-        if cube is not None:
-            cube[~valid] = np.nan
+        if not valid.any():
+            raise Exception("No pixel passed the validity checks (all background, "
+                            "no-data or saturated within the model's bands).")
 
         result = predictions if predict_fn is not None else scaled_out
         return result, original_shape, valid, cube, out_wl
@@ -524,10 +601,12 @@ def save_prediction_image(predictions, original_shape, image_meta, file_path,
             preds = np.where(np.asarray(valid_mask).ravel(), preds, np.nan)
 
         prediction_image = preds.reshape(rows, cols)
-        # Drop non-finite / non-positive predictions (extreme = background).
-        prediction_image = np.where(
-            np.isfinite(prediction_image) & (prediction_image > 0),
-            prediction_image, np.nan)
+        # Only non-finite values are no-data.  Zero and negative predictions
+        # are real model outputs (a property can legitimately be 0 or below,
+        # and a negative estimate is diagnostic), so they are written as-is;
+        # background pixels are already excluded through ``valid_mask``.
+        prediction_image = np.where(np.isfinite(prediction_image),
+                                    prediction_image, np.nan)
         raster = np.where(np.isnan(prediction_image), nodata,
                           prediction_image).astype('float32')
 
@@ -546,6 +625,39 @@ def save_prediction_image(predictions, original_shape, image_meta, file_path,
 
     except Exception as e:
         raise Exception(f"Failed to save prediction image: {str(e)}")
+
+
+def save_band_stack(bands, names, original_shape, image_meta, file_path,
+                    driver=None, nodata=-9999.0, valid_mask=None):
+    """Write named single-band layers (e.g. per-pixel uncertainty) as one raster.
+
+    ``bands`` is ``(n_px, k)`` (row-major pixels) or a list of ``k`` flat arrays;
+    ``names`` labels each band (band descriptions).  Georeferencing is copied from
+    ``image_meta`` exactly as for the prediction map.  Returns ``{name: 2-D
+    array with NaN outside valid pixels}``.
+    """
+    try:
+        rows, cols = original_shape[1], original_shape[2]
+        arr = np.asarray(bands, dtype='float32')
+        if arr.ndim == 2 and arr.shape[0] == len(names) and arr.shape[1] == rows * cols:
+            arr = arr.T
+        arr = arr.reshape(rows * cols, len(names))
+        if valid_mask is not None:
+            arr = np.where(np.asarray(valid_mask).ravel()[:, None], arr, np.nan)
+        stack = arr.T.reshape(len(names), rows, cols)
+        raster = np.where(np.isfinite(stack), stack, nodata).astype('float32')
+        out_driver = (driver or driver_for_path(file_path,
+                      fallback=image_meta.get('driver', 'GTiff')))
+        profile = _spatial_profile(image_meta, out_driver, len(names), rows, cols,
+                                   'float32', nodata)
+        with rasterio.open(file_path, 'w', **profile) as dst:
+            dst.write(raster)
+            for i, nm in enumerate(names):
+                with contextlib.suppress(Exception):
+                    dst.set_band_description(i + 1, str(nm))
+        return {nm: stack[i] for i, nm in enumerate(names)}
+    except Exception as e:
+        raise Exception(f"Failed to save band stack: {str(e)}")
 
 
 # ENVI-style interleave tokens (bil/bip/bsq) accepted from either the ENVI header

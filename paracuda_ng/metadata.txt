@@ -3,9 +3,9 @@ name=PARACUDA-NG
 qgisMinimumVersion=3.30
 qgisMaximumVersion=4.99
 description=Spectral machine learning: build, validate and apply regression models for spectroscopy and multispectral / hyperspectral imagery, integrated with QGIS raster layers.
-about=PARACUDA-NG (PARAmetric CUbe Data Analysis, Next Generation) is a spectral machine-learning toolkit for spectroscopy and multispectral / hyperspectral remote sensing, embedded in QGIS as a native, dockable panel. A 7-step wizard (Data, Configuration, Preprocess, Model, Validate, Execution, Apply) takes you from loading spectral data through spectral resampling to a selectable sensor grid (Sentinel-2, Landsat 5/7/8/9, EnMAP, EMIT, PRISMA, DESIS, PlanetScope, VENuS and more), preprocessing (smoothing, continuum removal, derivatives, absorbance, baseline correction), and training or comparing regression models (PLS-R, SVM, Ridge, Lasso, MLR, Elastic Net, Huber, Gradient Boosting, Gaussian Process, Random Forest, XGBoost) with optional Optuna hyperparameter tuning and cross-validation. A trained model can be applied directly to a loaded QGIS raster layer, writing the prediction back as a new layer with a matching colour map, or to an unknown tabular dataset. Additional tools include compositional (CLR/ALR/ILR) modelling for parts that sum to 100 percent, a label-permutation and spectral-mixing integrity suite, cross-sensor spectral harmonisation (transfer functions), and a data converter for arbitrary instrument layouts. PARACUDA-NG needs a few Python packages QGIS does not ship (scikit-learn, joblib, optuna, xgboost, rasterio, spectral); it installs them into QGIS's Python on first run, or via Tools then Install Python dependencies.
-version=1.0.2
-author=Sharad Kumar Gupta
+about=PARACUDA-NG (PARAmetric CUbe Data Analysis, Next Generation) is a spectral machine-learning toolkit for spectroscopy and multispectral / hyperspectral remote sensing, embedded in QGIS as a native, dockable panel. A 7-step wizard (Data, Configuration, Preprocess, Model, Validate, Execution, Apply) takes you from loading spectral data through spectral resampling to a selectable sensor grid (Sentinel-2, Landsat 5/7/8/9, EnMAP, EMIT, PRISMA, DESIS, PlanetScope, VENuS and more), preprocessing (smoothing, continuum removal, derivatives, absorbance, baseline correction), and training or comparing regression models (PLS-R, SVM, Ridge, Lasso, MLR, Elastic Net, Huber, Gradient Boosting, Gaussian Process, Random Forest, XGBoost) with optional Optuna hyperparameter tuning and cross-validation. A trained model can be applied directly to a loaded QGIS raster layer, writing the prediction back as a new layer with a matching colour map, or to an unknown tabular dataset. Additional tools include compositional (CLR/ALR/ILR) modelling for parts that sum to 100 percent, a label-permutation and spectral-mixing integrity suite, cross-sensor spectral harmonisation (transfer functions), a data converter for arbitrary instrument layouts, uncertainty analysis (leverage, Faber-Kowalski, bootstrap, quantile regression forest and conformal prediction intervals, validated with PICP, PIT and CRPS) that is saved with the model and carried into tabular predictions and per-pixel uncertainty rasters, and hover tooltips on every control. PARACUDA-NG needs a few Python packages QGIS does not ship (scikit-learn, joblib, optuna, xgboost, rasterio, spectral); it installs them into QGIS's Python on first run, or via Tools then Install Python dependencies.
+version=2.0.0
+author=Sharad Kumar Gupta, Jonti Evan Shepherd
 email=sharadgupta27@gmail.com
 tracker=https://github.com/sharadgupta27/paracuda-qgis/issues
 repository=https://github.com/sharadgupta27/paracuda-qgis
@@ -18,7 +18,14 @@ hasProcessingProvider=False
 experimental=False
 deprecated=False
 tags=spectroscopy,hyperspectral,multispectral,machine learning,regression,raster,remote sensing,soil,chemometrics,PLS,random forest,XGBoost,resampling,Sentinel-2,EnMAP,EMIT,PRISMA
-changelog=1.0.2
+changelog=2.0.0
+    - Uncertainty analysis (step 5 Validate): leverage-based (ASTM E1655), Faber-Kowalski error propagation, bootstrap / bagging, quantile regression forest and conformal prediction intervals at 90, 95 or 99 percent confidence, each explained in one line, with an optional reference-lab error and instrument noise.
+    - Training, cross-validation and test sets report bias, RMSEP, SEP, RPIQ, Lin's concordance and the RMSEP2 = SEP2 + bias2 split, plus interval checks (PICP, width, PIT, quantile coverage, CRPS, interval score) in the workbook, the PDF report and the Visualization tab.
+    - The uncertainty model is saved with the model: step 7 Apply adds prediction intervals to tabular predictions and writes a per-pixel uncertainty raster (added to QGIS as a layer) with leverage and an outside-calibration-domain flag; files with reference values are validated automatically.
+    - Optional SOC stock conversion with GUM + Monte Carlo uncertainty propagation and an uncertainty budget.
+    - Hover tooltips on every button, checkbox, drop-down and field, sharing one text table with the desktop tool and the Python package.
+    - The Mask background checkbox shows its ampersand again.
+    1.0.2
     - Raster-layer filter resolves the QGIS 3.34+ scoped enum first and only falls back to the pre-3.34 unscoped member, so the Qt6 compatibility check is clean while QGIS 3.30-3.33 keeps working.
     - Renamed an ambiguous single-letter local (E741) and replaced a bare except (E722) in the models backend.
     1.0.1

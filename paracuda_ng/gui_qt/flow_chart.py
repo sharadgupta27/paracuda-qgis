@@ -98,6 +98,8 @@ class FlowChart:
         val_val = (f"Test size {wiz.ed_test_size.text()}\n"
                    f"CV: {wiz.combo_cv.currentText()}  |  "
                    f"{wiz.combo_cores.currentText()} core(s)")
+        if hasattr(wiz, "uncertainty_flow_text"):
+            val_val += "\n" + wiz.uncertainty_flow_text()
         stages.append(("7", "Validation", val_val, ("7" in touched) or trained))
 
         targets = []

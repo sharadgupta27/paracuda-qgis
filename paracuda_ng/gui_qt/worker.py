@@ -139,6 +139,28 @@ def load_dataframe_async(parent, path, on_ok, sheet=None, reader=None,
     return worker
 
 
+class ReadImageWorker(QThread):
+    """Reads a geospatial image cube off the UI thread.
+
+    A hyperspectral scene is gigabytes; reading it on the UI thread froze QGIS
+    for the whole read.  Emits the ``read_image`` 5-tuple on success.
+    """
+
+    finished_ok = pyqtSignal(object)      # (data, meta, wavelengths, fwhms, info)
+    failed = pyqtSignal(str)
+
+    def __init__(self, path, parent=None):
+        super().__init__(parent)
+        self.path = path
+
+    def run(self):
+        try:
+            from . import predict
+            self.finished_ok.emit(predict.read_image(self.path))
+        except Exception as e:  # noqa: BLE001
+            self.failed.emit(str(e))
+
+
 class PredictImageWorker(QThread):
     """Runs whole-image prediction (resample→preprocess→predict→write) off-thread."""
 
@@ -149,7 +171,8 @@ class PredictImageWorker(QThread):
 
     def __init__(self, bundle, image_data, image_wavelengths, image_meta,
                  out_path, band_name, resample, mask_background, export_cube,
-                 image_path=None, interleave=None, parent=None):
+                 image_path=None, interleave=None, uncertainty=None, cmap='viridis',
+                 parent=None):
         super().__init__(parent)
         self.bundle = bundle
         self.image_data = image_data
@@ -162,6 +185,8 @@ class PredictImageWorker(QThread):
         self.export_cube = export_cube
         self.image_path = image_path
         self.interleave = interleave
+        self.uncertainty = uncertainty     # settings dict, or None = off
+        self.cmap = cmap
 
     def run(self):
         try:
@@ -174,7 +199,13 @@ class PredictImageWorker(QThread):
                     self.bundle, self.image_data, self.image_wavelengths,
                     resample=self.resample, mask_background=self.mask_background,
                     return_cube=self.export_cube,
-                    status=lambda m: self.logged.emit(str(m)))
+                    status=lambda m: self.logged.emit(str(m)),
+                    with_uncertainty=self.uncertainty is not None)
+            unc_outputs = None
+            if self.uncertainty is not None:
+                import numpy as np
+                unc_outputs = predictions
+                predictions = np.asarray(unc_outputs)[:, 0]
             n_bg = int((~valid_mask).sum()) if valid_mask is not None else 0
             if n_bg:
                 self.logged.emit(f"  ↳ Masked {n_bg} background/no-data pixel(s).")
@@ -182,6 +213,18 @@ class PredictImageWorker(QThread):
             predicted_image = predict.write_prediction_image(
                 predictions, original_shape, self.image_meta, self.out_path,
                 self.band_name, valid_mask)
+
+            unc_path, unc_figs = None, []
+            if unc_outputs is not None:
+                self.progressed.emit(80, "Writing uncertainty…")
+                try:
+                    unc_path, unc_figs = predict.write_image_uncertainty(
+                        self.bundle, unc_outputs, original_shape, valid_mask,
+                        self.image_meta, self.out_path,
+                        self.bundle.selected_property or "value", self.uncertainty,
+                        cmap=self.cmap, status=lambda m: self.logged.emit(str(m)))
+                except Exception as ue:  # noqa: BLE001
+                    self.logged.emit(f"  ⚠ Image uncertainty export failed: {ue}")
 
             cube_path = None
             if self.export_cube and resampled_cube is not None:
@@ -204,6 +247,8 @@ class PredictImageWorker(QThread):
                 'predicted_image': predicted_image,
                 'out_path': self.out_path,
                 'cube_path': cube_path,
+                'uncertainty_path': unc_path,
+                'uncertainty_figures': unc_figs,
             })
         except Exception as e:  # noqa: BLE001
             import traceback

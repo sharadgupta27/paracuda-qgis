@@ -46,6 +46,9 @@ class ParacudaPlugin:
     def unload(self):
         if self.panel is not None:
             with contextlib.suppress(Exception):
+                from .gui_qt import tooltips_qt
+                tooltips_qt.uninstall(self.panel)
+            with contextlib.suppress(Exception):
                 self.iface.removeDockWidget(self.panel)
             self.panel.deleteLater()
             self.panel = None

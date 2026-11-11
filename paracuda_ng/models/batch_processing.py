@@ -445,6 +445,19 @@ def create_reflectance_spectra_plot(X, wavelengths, sample_names=None, n_samples
     return fig
 
 
+# GUI model names (plus legacy spellings) whose importance is their coefficients.
+_LINEAR_COEF_MODELS = {'Ridge', 'Lasso', 'Elastic Net', 'ElasticNet',
+                       'Multiple Linear Regression', 'Linear Regression'}
+# Models whose 'correlations' vector is really a normalised coefficient vector
+# (see the trainers), so the plot must be labelled as coefficients.
+_COEF_PLOT_MODELS = {'PLS-R', 'PLSR', 'Ridge', 'Lasso', 'Elastic Net', 'ElasticNet'}
+
+
+def _base_model_name(model_type):
+    """GUI model name without decorations such as " (Tuned)"."""
+    return str(model_type).replace("(Tuned)", "").strip()
+
+
 def get_feature_importance(model, model_type, wavelengths, correlations=None):
     """
     Extract feature importance values for any model type
@@ -458,11 +471,12 @@ def get_feature_importance(model, model_type, wavelengths, correlations=None):
     Returns:
         numpy array of feature importance values
     """
+    model_type = _base_model_name(model_type)
     if model_type in ['Random Forest', 'XGBoost', 'Gradient Boosting']:
         # Feature importance for tree-based models
         if hasattr(model, 'feature_importances_'):
             return model.feature_importances_
-    elif model_type in ['Ridge', 'Lasso', 'ElasticNet', 'Linear Regression']:
+    elif model_type in _LINEAR_COEF_MODELS:
         # Coefficient-based importance for linear models
         if hasattr(model, 'coef_'):
             return np.abs(model.coef_)
@@ -499,6 +513,8 @@ def create_feature_importance_plot(model, model_type, wavelengths, property_name
     else:
         return_fig = False
 
+    label_type = model_type
+    model_type = _base_model_name(model_type)
     if model_type in ['Random Forest', 'XGBoost', 'Gradient Boosting']:
         # Feature importance for tree-based models - plot as line with wavelength on x-axis
         if hasattr(model, 'feature_importances_'):
@@ -516,7 +532,7 @@ def create_feature_importance_plot(model, model_type, wavelengths, property_name
             
             ax.set_xlabel('Wavelength [nm]', fontsize=12, fontweight='bold')
             ax.set_ylabel('Importance', fontsize=12, fontweight='bold')
-            ax.set_title(f'{model_type} - Feature Importance\n{property_name}',
+            ax.set_title(f'{label_type} - Feature Importance\n{property_name}',
                         fontsize=14, fontweight='bold')
             ax.grid(True, alpha=0.3)
             ax.legend(loc='upper right')
@@ -541,13 +557,13 @@ def create_feature_importance_plot(model, model_type, wavelengths, property_name
             ax.axhline(y=0, color='gray', linestyle='-', alpha=0.3)
             
             ax.set_xlabel('Wavelength [nm]', fontsize=12, fontweight='bold')
-            if model_type in ['PLSR', 'Ridge', 'Lasso', 'ElasticNet']:
+            if model_type in _COEF_PLOT_MODELS:
                 ax.set_ylabel('Normalized Coefficient', fontsize=12, fontweight='bold')
-                ax.set_title(f'{model_type} - Feature Coefficients\n{property_name}',
+                ax.set_title(f'{label_type} - Feature Coefficients\n{property_name}',
                             fontsize=14, fontweight='bold')
             else:
                 ax.set_ylabel('Correlation with Predictions', fontsize=12, fontweight='bold')
-                ax.set_title(f'{model_type} - Feature-Prediction Correlation\n{property_name}',
+                ax.set_title(f'{label_type} - Feature-Prediction Correlation\n{property_name}',
                             fontsize=14, fontweight='bold')
             ax.grid(True, alpha=0.3)
             ax.legend(loc='upper right')
@@ -689,16 +705,20 @@ def create_comparison_plots(comparison_df, property_name):
     ax = axes[1, 1]
     if 'Score' in comparison_df.columns:
         scores = comparison_df['Score']
-        ax.barh(models, scores, color=colors)
+        score_bars = ax.barh(models, scores, color=colors)
         ax.set_xlabel('Overall Score', fontsize=11, fontweight='bold')
         ax.set_title('Overall Model Score', fontsize=12, fontweight='bold')
         ax.grid(True, alpha=0.3, axis='x')
-        
-        # Highlight best model
-        best_idx = comparison_df['Score'].idxmax()
-        ax.get_children()[best_idx].set_color('gold')
-        ax.get_children()[best_idx].set_edgecolor('darkgoldenrod')
-        ax.get_children()[best_idx].set_linewidth(2)
+
+        # Highlight best model.  Bars follow the frame's ROW ORDER, so use the
+        # positional argmax (idxmax returns an index label, which no longer
+        # matches the bar position once the frame has been sorted).
+        score_vals = pd.to_numeric(scores, errors='coerce').to_numpy(dtype=float)
+        if np.any(np.isfinite(score_vals)):
+            best_bar = score_bars[int(np.nanargmax(score_vals))]
+            best_bar.set_color('gold')
+            best_bar.set_edgecolor('darkgoldenrod')
+            best_bar.set_linewidth(2)
     
     fig.tight_layout()
     return fig

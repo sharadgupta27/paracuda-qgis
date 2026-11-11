@@ -3,12 +3,38 @@ File operations for spectral analysis
 
 @author: Sharad Kumar Gupta
 """
+import re
+
 import pandas as pd
 import numpy as np
 import joblib
 from datetime import datetime
 from ..models.batch_processing import (assess_overfitting, compute_rpd,
                                      compute_nrmsep, rpd_quality)
+
+
+_BAD_SHEET_CHARS = re.compile(r"[\[\]:*?/\\]")
+
+
+def _sheet(writer, name):
+    """Excel-safe, unique sheet name for ``writer``.
+
+    Excel forbids the characters [ ] : * ? / and backslash in sheet titles and
+    caps them at 31 characters
+    (longer names are written anyway, but Excel then reports the workbook as
+    damaged).  Model and property names such as "Artificial Neural Network" or
+    "OC (g/kg)" break both rules, so names are cleaned, truncated, and
+    de-duplicated case-insensitively against the sheets already written.
+    """
+    base = _BAD_SHEET_CHARS.sub("_", str(name)).strip().strip("'") or "Sheet"
+    base = base[:31]
+    existing = {str(k).lower() for k in getattr(writer, "sheets", {})}
+    cand, i = base, 2
+    while cand.lower() in existing:
+        suffix = f"~{i}"
+        cand = base[:31 - len(suffix)] + suffix
+        i += 1
+    return cand
 
 def save_results_to_excel(output_filename, results_data):
     """
@@ -22,14 +48,14 @@ def save_results_to_excel(output_filename, results_data):
                 'Predicted': results_data['y_pred'],
                 'Absolute Error': np.abs(results_data['y_test'] - results_data['y_pred'])
             })
-            results_df.to_excel(writer, sheet_name=f'Predictions_{results_data["model_type"]}', index=False)
+            results_df.to_excel(writer, sheet_name=_sheet(writer, f'Predictions_{results_data["model_type"]}'), index=False)
             
             # Correlogram data
             correlogram_df = pd.DataFrame({
                 'Wavelength': results_data['filtered_wavelengths'],
                 'Correlation': results_data['correlations']
             })
-            correlogram_df.to_excel(writer, sheet_name=f'Correlogram_{results_data["model_type"]}', index=False)
+            correlogram_df.to_excel(writer, sheet_name=_sheet(writer, f'Correlogram_{results_data["model_type"]}'), index=False)
             
             # Performance metrics.  RMSEP is the held-out RMSE under its
             # chemometric name; nRMSEP is a percentage of the observed range and
@@ -77,40 +103,47 @@ def save_results_to_excel(output_filename, results_data):
                     performance_data['Value'].append(cv_results['parameters']['k_folds'])
             
             stats_df = pd.DataFrame(performance_data)
-            stats_df.to_excel(writer, sheet_name=f'Performance_{results_data["model_type"]}', index=False)
+            stats_df.to_excel(writer, sheet_name=_sheet(writer, f'Performance_{results_data["model_type"]}'), index=False)
             
             # Model parameters
             params_df = pd.DataFrame({
                 'Parameter': list(results_data['params'].keys()),
                 'Value': [str(v) for v in results_data['params'].values()]
             })
-            params_df.to_excel(writer, sheet_name=f'Parameters_{results_data["model_type"]}', index=False)
+            params_df.to_excel(writer, sheet_name=_sheet(writer, f'Parameters_{results_data["model_type"]}'), index=False)
 
             # Hyperparameter search space (only present when the model was tuned)
             if results_data.get('hyperparameter_search_space'):
                 search_df = pd.DataFrame(results_data['hyperparameter_search_space'])
                 search_df.to_excel(
-                    writer, sheet_name=f'SearchSpace_{results_data["model_type"]}', index=False)
+                    writer, sheet_name=_sheet(writer, f'SearchSpace_{results_data["model_type"]}'), index=False)
 
             # Component optimization results if available
             if results_data.get('component_optimization_results'):
                 comp_opt = results_data['component_optimization_results']
+                # Scores are cross-validated on the TRAINING set (the test set
+                # plays no part in choosing the component count).
                 comp_opt_df = pd.DataFrame({
                     'Components': comp_opt['Components'],
-                    'RMSE': comp_opt['RMSE'],
-                    'R2_Score': comp_opt['R2_Score']
+                    'RMSECV (training)': comp_opt['RMSE'],
+                    'Q2 (training CV)': comp_opt['R2_Score']
                 })
-                comp_opt_df.to_excel(writer, sheet_name=f'ComponentOpt_{results_data["model_type"]}', index=False)
+                comp_opt_df.to_excel(writer, sheet_name=_sheet(writer, f'ComponentOpt_{results_data["model_type"]}'), index=False)
             
             # Cross-validation detailed results if available
             if results_data.get('cv_results') and results_data['cv_results']['cv_rmse_scores']:
                 cv_results = results_data['cv_results']
+                rmse_f = list(cv_results['cv_rmse_scores'])
+                r2_f = list(cv_results.get('cv_r2_scores') or [])
+                # Leave-One-Out folds hold one sample: R² is undefined per fold
+                # (the headline CV R² is pooled), so those cells stay empty.
+                r2_f = (r2_f + [float('nan')] * len(rmse_f))[:len(rmse_f)]
                 cv_detailed_df = pd.DataFrame({
-                    'Fold': range(1, len(cv_results['cv_rmse_scores']) + 1),
-                    'RMSE': cv_results['cv_rmse_scores'],
-                    'R2': cv_results['cv_r2_scores']
+                    'Fold': range(1, len(rmse_f) + 1),
+                    'RMSE': rmse_f,
+                    'R2': r2_f
                 })
-                cv_detailed_df.to_excel(writer, sheet_name=f'CrossValidation_{results_data["model_type"]}', index=False)
+                cv_detailed_df.to_excel(writer, sheet_name=_sheet(writer, f'CrossValidation_{results_data["model_type"]}'), index=False)
             
             # Data statistics if requested
             if results_data.get('export_stats') and results_data.get('data_stats'):
@@ -119,18 +152,27 @@ def save_results_to_excel(output_filename, results_data):
                 # Input statistics
                 input_stats_df = pd.DataFrame.from_dict(
                     data_stats['Input Data Statistics'], orient='index', columns=['Value'])
-                input_stats_df.to_excel(writer, sheet_name=f'Input Statistics_{results_data["model_type"]}')
+                input_stats_df.to_excel(writer, sheet_name=_sheet(writer, f'Input Statistics_{results_data["model_type"]}'))
                 
                 # Spectral statistics
                 for stat_type, stat_data in data_stats['Spectral Statistics'].items():
                     stat_df = pd.DataFrame.from_dict(stat_data, orient='index', columns=['Value'])
                     sheet_name = f'Spectral {stat_type}_{results_data["model_type"]}'
-                    stat_df.to_excel(writer, sheet_name=sheet_name)
+                    stat_df.to_excel(writer, sheet_name=_sheet(writer, sheet_name))
         
         return True
         
     except Exception as e:
         raise Exception(f"Failed to save results to Excel: {str(e)}")
+
+_BAD_FILE_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _safe_part(text):
+    """Filename-safe version of a property / model / input name (Windows and
+    POSIX): path separators and reserved characters become underscores."""
+    return _BAD_FILE_CHARS.sub("_", str(text)).strip().rstrip(".") or "_"
+
 
 def make_timestamp():
     """Return a filename timestamp (YYYYMMDD_HHMMSS) for the current moment.
@@ -146,7 +188,8 @@ def generate_default_filename(input_filename, selected_property, model_type,
     Generate default filename for results
     """
     timestamp = timestamp or make_timestamp()
-    return f"{input_filename}_{selected_property}_{model_type}_results_{timestamp}.xlsx"
+    return (f"{_safe_part(input_filename)}_{_safe_part(selected_property)}_"
+            f"{_safe_part(model_type)}_results_{timestamp}.xlsx")
 
 def generate_model_filename(input_filename, selected_property, model_type,
                             timestamp=None):
@@ -157,7 +200,8 @@ def generate_model_filename(input_filename, selected_property, model_type,
     embedded so the model file matches the Excel/PDF of the same analysis.
     """
     suffix = f"_{timestamp}" if timestamp else ""
-    return f"{input_filename}_{selected_property}_{model_type}_model{suffix}.joblib"
+    return (f"{_safe_part(input_filename)}_{_safe_part(selected_property)}_"
+            f"{_safe_part(model_type)}_model{suffix}.joblib")
 
 
 def save_batch_results_to_excel(output_filename, batch_results, comparison_df):
@@ -187,7 +231,7 @@ def save_batch_results_to_excel(output_filename, batch_results, comparison_df):
                             'Predicted': results['y_pred'],
                             'Absolute_Error': np.abs(results['y_test'] - results['y_pred'])
                         })
-                        pred_df.to_excel(writer, sheet_name=f'{sheet_prefix}_Pred', index=False)
+                        pred_df.to_excel(writer, sheet_name=_sheet(writer, f'{sheet_prefix}_Pred'), index=False)
                     
                     # Metrics
                     metrics_data = {
@@ -212,7 +256,7 @@ def save_batch_results_to_excel(output_filename, batch_results, comparison_df):
                         ])
                     
                     metrics_df = pd.DataFrame(metrics_data)
-                    metrics_df.to_excel(writer, sheet_name=f'{sheet_prefix}_Metrics', index=False)
+                    metrics_df.to_excel(writer, sheet_name=_sheet(writer, f'{sheet_prefix}_Metrics'), index=False)
                     
                     # Correlations (if available)
                     if 'correlations' in results and 'wavelengths' in results:
@@ -220,7 +264,7 @@ def save_batch_results_to_excel(output_filename, batch_results, comparison_df):
                             'Wavelength': results['wavelengths'],
                             'Correlation': results['correlations']
                         })
-                        corr_df.to_excel(writer, sheet_name=f'{sheet_prefix}_Corr', index=False)
+                        corr_df.to_excel(writer, sheet_name=_sheet(writer, f'{sheet_prefix}_Corr'), index=False)
         
         return True
         
@@ -252,8 +296,8 @@ def generate_property_filename(input_filename, property_name, timestamp=None):
     """
     timestamp = timestamp or datetime.now().strftime("%Y%m%d_%H%M%S")
     # Clean property name for filename
-    safe_prop = property_name.replace(' ', '_').replace('/', '_')
-    return f"{input_filename}_{safe_prop}_{timestamp}.xlsx"
+    safe_prop = _safe_part(property_name).replace(' ', '_')
+    return f"{_safe_part(input_filename)}_{safe_prop}_{timestamp}.xlsx"
 
 
 def save_property_batch_results(output_filename, property_name, results_dict, auto_select_best=False, best_model=None):
@@ -324,7 +368,7 @@ def save_property_batch_results(output_filename, property_name, results_dict, au
                         'Predicted': results['y_pred'],
                         'Absolute_Error': np.abs(results['y_test'] - results['y_pred'])
                     })
-                    pred_df.to_excel(writer, sheet_name=f'{sheet_prefix}_Pred', index=False)
+                    pred_df.to_excel(writer, sheet_name=_sheet(writer, f'{sheet_prefix}_Pred'), index=False)
                 
                 # Metrics
                 metrics_data = {
@@ -339,7 +383,7 @@ def save_property_batch_results(output_filename, property_name, results_dict, au
                     ]
                 }
                 metrics_df = pd.DataFrame(metrics_data)
-                metrics_df.to_excel(writer, sheet_name=f'{sheet_prefix}_Metrics', index=False)
+                metrics_df.to_excel(writer, sheet_name=_sheet(writer, f'{sheet_prefix}_Metrics'), index=False)
                 
                 # Correlations
                 if 'correlations' in results and 'wavelengths' in results:
@@ -347,7 +391,7 @@ def save_property_batch_results(output_filename, property_name, results_dict, au
                         'Wavelength': results['wavelengths'],
                         'Correlation': results['correlations']
                     })
-                    corr_df.to_excel(writer, sheet_name=f'{sheet_prefix}_Corr', index=False)
+                    corr_df.to_excel(writer, sheet_name=_sheet(writer, f'{sheet_prefix}_Corr'), index=False)
         
         return True
         
@@ -384,16 +428,19 @@ def save_unknown_predictions_to_excel(output_filename, input_df, predictions,
         out_df = input_df.copy()
         out_df[f'Predicted_{property_name}'] = predictions
 
+        pv = np.asarray(predictions, dtype=float)
+        fin = pv[np.isfinite(pv)]
+        nan = float('nan')
         summary_data = {
             'Metric': ['Count', 'Mean', 'Std Dev', 'Min', 'Max', 'CV (%)',
                        'Model', 'Property', 'Wavelength unit'],
             'Value': [
-                len(predictions),
-                float(np.mean(predictions)),
-                float(np.std(predictions)),
-                float(np.min(predictions)),
-                float(np.max(predictions)),
-                float(np.std(predictions) / (abs(np.mean(predictions)) + 1e-12) * 100),
+                int(fin.size),        # rows that received a prediction
+                float(fin.mean()) if fin.size else nan,
+                float(fin.std()) if fin.size else nan,
+                float(fin.min()) if fin.size else nan,
+                float(fin.max()) if fin.size else nan,
+                float(fin.std() / (abs(fin.mean()) + 1e-12) * 100) if fin.size else nan,
                 model_type,
                 property_name,
                 wavelength_unit,
@@ -449,8 +496,9 @@ def save_resampled_tabular_to_excel(output_filename, id_df, X_resampled, wavelen
 def generate_unknown_prediction_filename(input_filename, property_name, model_type):
     """Generate a timestamped filename for unknown-data prediction results."""
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    safe_prop = property_name.replace(' ', '_').replace('/', '_')
-    return f"{input_filename}_{safe_prop}_{model_type}_unknown_predictions_{timestamp}.xlsx"
+    safe_prop = _safe_part(property_name).replace(' ', '_')
+    return (f"{_safe_part(input_filename)}_{safe_prop}_{_safe_part(model_type)}"
+            f"_unknown_predictions_{timestamp}.xlsx")
 
 
 def save_transfer_function(output_filename, pls, scaler_s, scaler_t,

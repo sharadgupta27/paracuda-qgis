@@ -493,18 +493,186 @@ def fit_msc_reference(spectra):
     return np.nanmean(X, axis=0)
 
 
-def ensure_msc_reference(spectra, method, kwargs):
+def ensure_msc_reference(spectra, method, kwargs, fit_rows=None):
     """Populate ``kwargs['msc_reference']`` for Multiplicative Scatter
     Correction, in place.
+
+    ``fit_rows`` selects the rows the reference is fitted on.  Callers pass the
+    TRAINING rows (see :func:`training_row_indices`) so the held-out test spectra
+    never inform the transform; ``None`` uses every row.
 
     A no-op for every other method, and for Multiplicative Scatter Correction
     when a reference is already present (a loaded model, or a re-run of the same
     configuration).
     """
-    if (normalize_preprocess_method(method) in FITTED_PREPROCESS_METHODS
-            and not len(np.asarray(kwargs.get('msc_reference') or []))):
-        kwargs['msc_reference'] = [float(v) for v in fit_msc_reference(spectra)]
+    ref = kwargs.get('msc_reference')
+    has_ref = ref is not None and np.asarray(ref, dtype=float).size > 0
+    if normalize_preprocess_method(method) in FITTED_PREPROCESS_METHODS and not has_ref:
+        X = np.asarray(spectra, dtype=float)
+        if fit_rows is not None:
+            X = X[np.asarray(fit_rows, dtype=int)]
+        kwargs['msc_reference'] = [float(v) for v in fit_msc_reference(X)]
     return kwargs
+
+
+# Methods whose transform depends on the band positions (wavelengths), not just
+# the band order.  The model's input grid is stored in their kwargs at training
+# time so prediction uses exactly the same geometry.
+GRID_PREPROCESS_METHODS = {"Continuum Removal", "First Derivative", "Second Derivative"}
+
+
+def ensure_grid_kwargs(method, kwargs, wavelengths):
+    """Record the model-grid wavelengths in ``kwargs`` for grid-aware methods.
+
+    Continuum removal builds its convex hull over the wavelength axis and the
+    derivatives divide by the real band spacing, so both need the band
+    positions.  Storing them here (like the MSC reference) makes them travel
+    with the saved model to tabular, image and uncertainty prediction.  Also
+    stamps the continuum-removal algorithm version so models trained before the
+    convex-hull fix keep reproducing the transform they were fitted on.
+    """
+    m = normalize_preprocess_method(method)
+    if m in GRID_PREPROCESS_METHODS and wavelengths is not None:
+        kwargs['wavelengths'] = [float(w) for w in np.asarray(wavelengths, dtype=float).ravel()]
+    if m == "Continuum Removal":
+        kwargs.setdefault('continuum', 'convex_hull')
+    return kwargs
+
+
+# Marker for models saved before continuum removal used the convex hull.
+LEGACY_CONTINUUM = 'legacy_max'
+
+
+def upgrade_legacy_preprocess_kwargs(method, kwargs):
+    """Flag a LOADED model's kwargs so its preprocessing matches training.
+
+    Models trained before the convex-hull fix carry no ``'continuum'`` key; their
+    "continuum removal" was really division by the spectrum maximum, and they
+    must keep receiving that transform at prediction time.  New models always
+    carry ``'continuum': 'convex_hull'`` (see :func:`ensure_grid_kwargs`).
+    Returns the (possibly new) kwargs dict.
+    """
+    kwargs = dict(kwargs or {})
+    if (normalize_preprocess_method(method) == "Continuum Removal"
+            and 'continuum' not in kwargs):
+        kwargs['continuum'] = LEGACY_CONTINUUM
+    return kwargs
+
+
+def training_row_indices(n_rows, test_size, keep=None, random_state=42):
+    """Indices (into the ``n_rows`` input rows) that ``train_test_split`` will
+    put in the TRAINING set.
+
+    ``train_test_split``'s permutation depends only on the sample count,
+    ``test_size`` and ``random_state``, so splitting ``arange`` reproduces the
+    exact rows the real split uses.  ``keep`` is an optional boolean / index
+    mask of rows that survive filtering before the split (e.g. target-outlier
+    removal).  Used to fit training-only transforms such as the MSC reference
+    before the split is materialised.
+    """
+    from sklearn.model_selection import train_test_split
+    idx = np.arange(int(n_rows))
+    if keep is not None:
+        idx = idx[np.asarray(keep)]
+    tr, _ = train_test_split(idx, test_size=test_size, random_state=random_state)
+    return np.sort(tr)
+
+
+def format_preprocess_kwargs(kwargs):
+    """Compact text of preprocessing kwargs for the status log (long vectors such
+    as the MSC reference or the band grid are summarised, not dumped)."""
+    if not kwargs:
+        return ""
+    parts = []
+    for k, v in kwargs.items():
+        if isinstance(v, (list, tuple, np.ndarray)) and len(v) > 6:
+            parts.append(f"{k}=<{len(v)} values>")
+        else:
+            parts.append(f"{k}={v}")
+    return "{" + ", ".join(parts) + "}"
+
+
+def fill_missing_spectra(X):
+    """Fill NaN/Inf inside unknown (prediction) spectra without dropping rows.
+
+    Prediction rows must stay aligned with the input file, so instead of the
+    training-time strategies each spectrum is repaired along the band axis:
+    linear interpolation between its finite bands (edge gaps take the nearest
+    finite value).  A row with no finite band at all cannot be predicted; it is
+    zero-filled and flagged so the caller can blank its prediction.
+
+    Returns ``(X_filled, empty_rows, n_filled)``.
+    """
+    X = np.array(X, dtype=float, copy=True)
+    bad = ~np.isfinite(X)
+    if not bad.any():
+        return X, np.zeros(X.shape[0], dtype=bool), 0
+    n_filled = int(bad.sum())
+    xp = np.arange(X.shape[1], dtype=float)
+    empty = np.zeros(X.shape[0], dtype=bool)
+    for i in np.where(bad.any(axis=1))[0]:
+        good = ~bad[i]
+        if not good.any():
+            X[i] = 0.0
+            empty[i] = True
+            continue
+        X[i, bad[i]] = np.interp(xp[bad[i]], xp[good], X[i, good])
+    return X, empty, n_filled
+
+
+def _upper_hull_envelope(spectra, x):
+    """Upper convex hull of every row of ``spectra`` over abscissa ``x``,
+    evaluated at ``x`` (vectorised Andrew monotone-chain, rows in parallel)."""
+    Y = np.asarray(spectra, dtype=float)
+    m, n = Y.shape
+    if n < 3:
+        return Y.copy()
+    x = np.asarray(x, dtype=float)
+    rows_all = np.arange(m)
+    stack = np.zeros((m, n), dtype=np.int32)
+    top = np.ones(m, dtype=np.int64)          # stack[:, 0] = 0 already
+    for k in range(1, n):
+        while True:
+            cand = np.nonzero(top >= 2)[0]
+            if cand.size == 0:
+                break
+            i1 = stack[cand, top[cand] - 2]
+            i2 = stack[cand, top[cand] - 1]
+            # Cross product of (p2 - p1) × (pk - p1); >= 0 means pk lies on or
+            # above the chord p1→p2, so p2 is not an upper-hull vertex.
+            cross = ((x[i2] - x[i1]) * (Y[cand, k] - Y[cand, i1])
+                     - (Y[cand, i2] - Y[cand, i1]) * (x[k] - x[i1]))
+            pop = cross >= 0
+            if not pop.any():
+                break
+            top[cand[pop]] -= 1
+        stack[rows_all, top] = k
+        top += 1
+    # Mark hull vertices, then interpolate linearly between neighbouring ones.
+    is_v = np.zeros((m, n), dtype=bool)
+    col = np.arange(n)
+    valid_slot = col[None, :] < top[:, None]
+    is_v[np.repeat(rows_all, n)[valid_slot.ravel()], stack[valid_slot]] = True
+    left = np.maximum.accumulate(np.where(is_v, col[None, :], -1), axis=1)
+    right = np.minimum.accumulate(np.where(is_v, col[None, :], n)[:, ::-1], axis=1)[:, ::-1]
+    yl = np.take_along_axis(Y, left, axis=1)
+    yr = np.take_along_axis(Y, right, axis=1)
+    xl, xr = x[left], x[right]
+    span = xr - xl
+    t = np.divide(x[None, :] - xl, span, out=np.zeros_like(span), where=span != 0)
+    return yl + (yr - yl) * t
+
+
+def _band_axis(spectra, kwargs):
+    """Wavelength axis for grid-aware methods (index spacing when unknown or
+    when the stored grid does not match the spectra's band count)."""
+    wl = kwargs.get('wavelengths')
+    n = spectra.shape[1]
+    if wl is not None:
+        wl = np.asarray(wl, dtype=float).ravel()
+        if wl.size == n and np.all(np.isfinite(wl)) and np.all(np.diff(wl) > 0):
+            return wl
+    return np.arange(n, dtype=float)
 
 
 def preprocess_spectra(spectra, method, **kwargs):
@@ -543,39 +711,60 @@ def preprocess_spectra(spectra, method, **kwargs):
             outlier_method = kwargs.get('outlier_method', 'zscore')
             threshold = kwargs.get('threshold', 3.0)
             
-            # Identify outlier samples
-            if outlier_method == 'zscore':
-                # Calculate z-scores for each sample's mean spectrum value
-                sample_means = np.mean(spectra, axis=1)
-                z_scores = np.abs(stats.zscore(sample_means))
-                mask = z_scores < threshold
-            elif outlier_method == 'iqr':
-                # IQR method
-                sample_means = np.mean(spectra, axis=1)
-                Q1 = np.percentile(sample_means, 25)
-                Q3 = np.percentile(sample_means, 75)
-                IQR = Q3 - Q1
-                lower_bound = Q1 - threshold * IQR
-                upper_bound = Q3 + threshold * IQR
-                mask = (sample_means >= lower_bound) & (sample_means <= upper_bound)
-            else:
-                return spectra
-            
+            # Identify outlier samples from each sample's mean spectrum value.
+            sample_means = np.mean(spectra, axis=1)
+            finite = np.isfinite(sample_means)
+            mask = np.ones(spectra.shape[0], dtype=bool)
+            if outlier_method not in ('zscore', 'iqr'):
+                return spectra, mask
+            if int(finite.sum()) >= 3:
+                vals = sample_means[finite]
+                if outlier_method == 'zscore':
+                    sd = float(np.std(vals))
+                    # Zero spread means no sample deviates - keep them all
+                    # (scipy's zscore would return NaN and drop every row).
+                    if sd > 0 and np.isfinite(sd):
+                        z = np.abs(sample_means - float(np.mean(vals))) / sd
+                        mask = ~(z >= threshold)
+                else:  # iqr
+                    Q1, Q3 = np.percentile(vals, [25, 75])
+                    IQR = Q3 - Q1
+                    if IQR > 0:
+                        lower_bound = Q1 - threshold * IQR
+                        upper_bound = Q3 + threshold * IQR
+                        mask = ~((sample_means < lower_bound) | (sample_means > upper_bound))
+
             # Return both filtered data and mask
             return spectra[mask, :], mask
-        
+
         elif method == "Continuum Removal":
-            # Vectorized continuum removal across all samples at once
-            hull = np.maximum.accumulate(spectra, axis=1)
-            hull = np.maximum.accumulate(hull[:, ::-1], axis=1)[:, ::-1]
-            processed = spectra / (hull + 1e-10)  # Avoid division by zero
-            return processed
-            
+            X = np.asarray(spectra, dtype=float)
+            if kwargs.get('continuum') == LEGACY_CONTINUUM:
+                # Legacy transform (models saved before the convex-hull fix,
+                # flagged on load by upgrade_legacy_preprocess_kwargs): the old
+                # running-max envelope reduced to each spectrum's maximum.
+                # Reproduced exactly so those models keep predicting on the
+                # features they were trained with.
+                return X / (np.max(X, axis=1, keepdims=True) + 1e-10)
+            # Continuum removal (Clark & Roush 1984): divide each spectrum by
+            # its upper convex hull over the wavelength axis.
+            hull = _upper_hull_envelope(X, _band_axis(X, kwargs))
+            return X / np.where(np.abs(hull) < 1e-10, 1e-10, hull)
+
         elif method == "First Derivative":
-            return np.gradient(spectra, axis=1)
-            
+            X = np.asarray(spectra, dtype=float)
+            if X.shape[1] < 2:
+                return np.zeros_like(X)
+            # Derivative per unit wavelength, so non-uniform grids and gaps
+            # left by excluded ranges are differentiated over their true width.
+            return np.gradient(X, _band_axis(X, kwargs), axis=1)
+
         elif method == "Second Derivative":
-            return np.gradient(np.gradient(spectra, axis=1), axis=1)
+            X = np.asarray(spectra, dtype=float)
+            if X.shape[1] < 2:
+                return np.zeros_like(X)
+            ax = _band_axis(X, kwargs)
+            return np.gradient(np.gradient(X, ax, axis=1), ax, axis=1)
             
         elif method == "Absorbance":
             # Ensure no zero or negative values
@@ -740,8 +929,11 @@ def calculate_statistics(data):
 # across its 400-2500 nm range (its exact centres vary slightly per scene).
 # ---------------------------------------------------------------------------
 
-# Sentinel-2A MSI reflective band centres (B1-B9, B11, B12) and their published
-# FWHM bandwidths (nm). Sentinel-2 has no thermal channels.
+# Sentinel-2A MSI band centres and published FWHM bandwidths (nm) for the
+# 10 m / 20 m surface bands B2-B8, B8A, B11 and B12.  The 60 m atmospheric
+# bands B1 (443 nm, aerosol) and B9 (945 nm, water vapour) and the cirrus band
+# B10 are deliberately omitted - they are not surface-reflectance bands.
+# Sentinel-2 has no thermal channels.
 _S2_REFLECTIVE = [490, 560, 665, 705, 740, 783, 842, 865, 1610, 2190]
 _S2_FWHM       = [ 65,  35,  30,  15,  15,  20, 115,  20,  90,  180]
 
@@ -1646,7 +1838,11 @@ def filter_wavelengths(wavelengths, min_wave, max_wave, resampling, spacing,
             # interpolation point falls outside the original data range.
             new_wavelengths = new_wavelengths[
                 (new_wavelengths >= data_min) & (new_wavelengths <= data_max)]
-            if len(new_wavelengths) == 0 or new_wavelengths[-1] < data_max:
+            # Close the grid at the data edge only when the uncovered tail is
+            # more than half a step wide - appending it unconditionally created
+            # an irregular final band just a few nm after the previous one.
+            if len(new_wavelengths) == 0 or (
+                    data_max - new_wavelengths[-1] > 0.5 * spacing):
                 new_wavelengths = np.append(new_wavelengths, data_max)
             # For a bandwidth-aware method on the uniform grid there is no
             # instrument FWHM, so use the grid spacing as the response width.
@@ -1774,10 +1970,13 @@ def randomize_label_test(X, y, n_permutations=100, n_components=5, cv=5):
     -------
     perm_r2 : list of float   - permuted CV-R² scores
     """
-    n_comp = min(n_components, X.shape[0] - 2, X.shape[1])
-    model = PLSRegression(n_components=max(1, n_comp))
-    rng = np.random.RandomState(42)
     cv_k = max(2, min(cv, len(y)))
+    # Clamp to the smallest CV training fold so every permuted fit is valid;
+    # the caller uses permutation_n_components() for the observed score so
+    # both sides use the SAME model.
+    n_comp = permutation_n_components(X.shape[0], X.shape[1], cv_k, n_components)
+    model = PLSRegression(n_components=n_comp)
+    rng = np.random.RandomState(42)
     perm_r2 = []
     for _ in range(n_permutations):
         y_perm = rng.permutation(y)
@@ -1786,6 +1985,23 @@ def randomize_label_test(X, y, n_permutations=100, n_components=5, cv=5):
                                  scoring='r2')
         perm_r2.append(float(np.mean(scores)))
     return perm_r2
+
+
+def permutation_n_components(n_samples, n_features, cv, n_components=5):
+    """PLS component count shared by the observed and permuted permutation-test
+    fits: at most ``n_components`` and valid for the smallest CV training fold."""
+    cv_k = max(2, min(int(cv), int(n_samples)))
+    min_train = int(n_samples) - int(np.ceil(int(n_samples) / cv_k))
+    return int(max(1, min(int(n_components), min_train, int(n_features))))
+
+
+def permutation_p_value(perm_scores, observed):
+    """Permutation-test p-value (Phipson & Smyth 2010): (b + 1) / (m + 1), where
+    b of the m permuted scores reach the observed one.  Never exactly zero, as a
+    finite number of permutations cannot establish p = 0."""
+    perm = np.asarray(perm_scores, dtype=float)
+    b = int(np.sum(perm >= float(observed)))
+    return (b + 1.0) / (perm.size + 1.0)
 
 
 def _random_derangement(m, rng):

@@ -13,8 +13,13 @@ import contextlib
 import os
 
 from qgis.PyQt.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QGroupBox, QPushButton,
-    QCheckBox, QComboBox, QFileDialog, QMessageBox,
+    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QGroupBox, QPushButton,
+    QCheckBox, QComboBox, QLineEdit, QFileDialog, QMessageBox,
+)
+
+from ..validation.uncertainty import (
+    DEFAULT_SETTINGS as UNC_DEFAULTS, SHORT_NAMES as UNC_SHORT,
+    normalize_settings as unc_normalize_settings,
 )
 
 try:
@@ -50,6 +55,7 @@ class ApplyUI:
     def __init__(self, panel):
         self.panel = panel
         self.worker = None
+        self._img_loader = None          # keep a reference while the read runs
         self._last_out_path = None
 
     # ----------------------------------------------------------------- build
@@ -67,7 +73,9 @@ class ApplyUI:
 
         # -- Model Management --
         mbox = QGroupBox("Model Management")
-        mh = QHBoxLayout(mbox)
+        mv = QVBoxLayout(mbox)
+        mh = QHBoxLayout()
+        mv.addLayout(mh)
         self.btn_save = QPushButton("💾 Save")
         self.btn_save.clicked.connect(self.save_model)
         self.btn_save.setEnabled(False)
@@ -79,6 +87,10 @@ class ApplyUI:
         mh.addWidget(self.btn_save)
         mh.addWidget(self.btn_load)
         mh.addWidget(self.btn_view)
+        # Whether the current model can give prediction ranges (uncertainty).
+        self.lbl_unc_status = QLabel("")
+        self.lbl_unc_status.setWordWrap(True)
+        mv.addWidget(self.lbl_unc_status)
         v.addWidget(mbox)
 
         # -- Tabular Prediction --
@@ -89,6 +101,9 @@ class ApplyUI:
         tv.addWidget(self.chk_tabular)
         self.chk_export_tab = QCheckBox("Export resampled data (to validate resampling)")
         tv.addWidget(self.chk_export_tab)
+        self.chk_unc_tab = QCheckBox("Add prediction intervals (uncertainty)")
+        self.chk_unc_tab.setChecked(True)
+        tv.addWidget(self.chk_unc_tab)
         trow = QHBoxLayout()
         self.btn_load_tab = QPushButton("📂 Load Excel")
         self.btn_load_tab.clicked.connect(self.load_tabular)
@@ -124,11 +139,14 @@ class ApplyUI:
         self.chk_add_to_qgis = QCheckBox("Add prediction result to QGIS as a new layer")
         self.chk_add_to_qgis.setChecked(True)
         iv.addWidget(self.chk_add_to_qgis)
-        self.chk_mask_bg = QCheckBox("Mask background / no-data pixels (skip NaN, zero & extreme)")
+        self.chk_mask_bg = QCheckBox("Mask background / no-data pixels (skip NaN, zero && extreme)")
         self.chk_mask_bg.setChecked(True)
         iv.addWidget(self.chk_mask_bg)
         self.chk_export_cube = QCheckBox("Export resampled cube (to validate resampling)")
         iv.addWidget(self.chk_export_cube)
+        self.chk_unc_img = QCheckBox("Create uncertainty maps")
+        self.chk_unc_img.setChecked(True)
+        iv.addWidget(self.chk_unc_img)
 
         irow = QHBoxLayout()
         self.btn_load_img = QPushButton("📁 Load")
@@ -151,16 +169,83 @@ class ApplyUI:
         crow.addWidget(self.combo_cmap, 1)
         iv.addLayout(crow)
         v.addWidget(ibox)
+        v.addWidget(self._build_stock_box())
         v.addStretch(1)
 
         self._sync_tabular()
         self._sync_image()
+        self._refresh_unc_status()
         return page
+
+    def _build_stock_box(self):
+        sbox = QGroupBox("SOC Stock (optional)")
+        sv = QVBoxLayout(sbox)
+        self.chk_stock = QCheckBox("Convert SOC to stock (GUM + Monte Carlo)")
+        self.chk_stock.toggled.connect(self._sync_stock)
+        sv.addWidget(self.chk_stock)
+        hint = QLabel("For an SOC model in %: stock (Mg C/ha) = SOC × bulk density × "
+                      "depth × (1 − coarse fraction), with every uncertainty combined. "
+                      "Applied to tabular and image predictions that have ranges.")
+        hint.setObjectName("Hint")
+        hint.setWordWrap(True)
+        sv.addWidget(hint)
+        self.stock_fields = QWidget()
+        g = QGridLayout(self.stock_fields)
+        g.setContentsMargins(0, 0, 0, 0)
+        self.ed_stock = {}
+        for i, (key, ukey, label, unit) in enumerate((
+                ('bd', 'u_bd', "Bulk density", "g/cm³"),
+                ('depth', 'u_depth', "Depth", "cm"),
+                ('coarse', 'u_coarse', "Coarse fraction", "0-1"))):
+            g.addWidget(QLabel(f"{label}:"), i, 0)
+            ev = QLineEdit(f"{UNC_DEFAULTS[key]:g}")
+            eu = QLineEdit(f"{UNC_DEFAULTS[ukey]:g}")
+            ev.setFixedWidth(60)
+            eu.setFixedWidth(60)
+            self.ed_stock[key] = ev
+            self.ed_stock[ukey] = eu
+            g.addWidget(ev, i, 1)
+            g.addWidget(QLabel("±"), i, 2)
+            g.addWidget(eu, i, 3)
+            g.addWidget(QLabel(unit), i, 4)
+        g.setColumnStretch(5, 1)
+        sv.addWidget(self.stock_fields)
+        self._sync_stock()
+        return sbox
+
+    def _sync_stock(self, *_):
+        self.stock_fields.setVisible(self.chk_stock.isChecked())
+
+    def reset_uncertainty(self):
+        self.chk_unc_tab.setChecked(True)
+        self.chk_unc_img.setChecked(True)
+        self.chk_stock.setChecked(False)
+        for k, ed in self.ed_stock.items():
+            ed.setText(f"{UNC_DEFAULTS[k]:g}")
+        self._refresh_unc_status()
+
+    def _refresh_unc_status(self):
+        bundle = self.panel.bundle
+        um = getattr(bundle, "uncertainty", None) if bundle is not None else None
+        if um is not None:
+            self.lbl_unc_status.setText(
+                f"Uncertainty model: ✓ {', '.join(UNC_SHORT[k] for k in um.available())} "
+                f"at {um.level:.0%} - prediction ranges are available.")
+            self.lbl_unc_status.setStyleSheet("color: #15803d;")
+        elif bundle is not None:
+            self.lbl_unc_status.setText(
+                "Uncertainty model: none - tick 'Estimate prediction uncertainty' in "
+                "step 5 (Validate) and Run again to get ranges.")
+            self.lbl_unc_status.setStyleSheet("color: #b06000;")
+        else:
+            self.lbl_unc_status.setText("Uncertainty model: train or load a model first.")
+            self.lbl_unc_status.setStyleSheet("")
 
     # -------------------------------------------------------- enable/disable
     def on_model_available(self):
         self.btn_save.setEnabled(self.panel.save_state is not None)
         self.btn_view.setEnabled(self.panel.bundle is not None)
+        self._refresh_unc_status()
         self._sync_tabular()
         self._sync_image()
 
@@ -322,9 +407,9 @@ class ApplyUI:
             return
 
         try:
-            predictions, export_mtx, export_wl = predict.predict_tabular(
+            predictions, export_mtx, export_wl, X_scaled = predict.predict_tabular(
                 bundle, panel.tabular_df, panel.tabular_wl_nm, panel.tabular_wl_cols,
-                "nm", resample=resample, status=panel.append_status)
+                "nm", resample=resample, status=panel.append_status, return_scaled=True)
         except Exception as e:  # noqa: BLE001
             QMessageBox.critical(panel, "Prediction Error", str(e))
             return
@@ -342,6 +427,7 @@ class ApplyUI:
         predict.save_tabular_predictions(out, panel.tabular_df, predictions, prop,
                                          bundle.model_type, "nm")
         panel.append_status(f"Predictions saved: {out}")
+        self._tabular_uncertainty(bundle, X_scaled, export_mtx, predictions, out, prop)
         if self.chk_export_tab.isChecked():
             from ..utils.file_operations import save_resampled_tabular_to_excel
             id_cols = [c for c in panel.tabular_df.columns
@@ -361,13 +447,28 @@ class ApplyUI:
         path = self._resolve_image_source()
         if not path:
             return
-        from . import predict
-        try:
-            (panel.image_data, panel.image_meta, panel.image_wavelengths,
-             panel.image_fwhms, info) = predict.read_image(path)
-        except Exception as e:  # noqa: BLE001
-            QMessageBox.critical(panel, "Error", f"Failed to load image: {e}")
-            return
+        # Read off the UI thread: a hyperspectral cube is gigabytes and reading
+        # it here froze QGIS for the whole read.
+        from .worker import ReadImageWorker
+        self.btn_load_img.setEnabled(False)
+        panel.append_status(f"Reading image: {path} …")
+        self._img_loader = ReadImageWorker(path, parent=panel)
+        self._img_loader.finished_ok.connect(
+            lambda res, _p=path: self._on_image_loaded(_p, res))
+        self._img_loader.failed.connect(self._on_image_load_failed)
+        self._img_loader.start()
+
+    def _on_image_load_failed(self, msg):
+        self.btn_load_img.setEnabled(True)
+        self._img_loader = None
+        QMessageBox.critical(self.panel, "Error", f"Failed to load image: {msg}")
+
+    def _on_image_loaded(self, path, result):
+        panel = self.panel
+        self._img_loader = None
+        self.btn_load_img.setEnabled(True)
+        (panel.image_data, panel.image_meta, panel.image_wavelengths,
+         panel.image_fwhms, info) = result
         panel.image_path = path
         panel.image_interleave = info.get('interleave')
         panel.append_status(f"Loaded image: {path}")
@@ -375,8 +476,19 @@ class ApplyUI:
                            f"Shape (bands, rows, cols): {panel.image_data.shape}")
         if panel.image_wavelengths:
             wl = panel.image_wavelengths
+            orig = info.get('wavelength_units_original')
+            conv = (f"  (converted from {orig})"
+                    if orig and str(orig).strip().lower() not in
+                    ('nm', 'nanometer', 'nanometers', 'nanometre', 'nanometres')
+                    and info.get('wavelength_units') == 'nm' else "")
             panel.append_status(f"Header wavelengths: {len(wl)} bands "
-                               f"({wl[0]:.1f}–{wl[-1]:.1f} nm)")
+                               f"({wl[0]:.1f}–{wl[-1]:.1f} nm){conv}")
+        else:
+            panel.append_status("No wavelengths in header - the model's band grid "
+                                "will be assumed at prediction time.")
+        if info.get('gain_applied'):
+            panel.append_status("Radiometric scaling from the header applied - values "
+                                "are now in physical/reflectance units.")
         self._sync_image()
 
     def _resolve_image_source(self):
@@ -409,6 +521,10 @@ class ApplyUI:
                   if panel.image_wavelengths
                   and len(panel.image_wavelengths) == panel.image_data.shape[0]
                   else None)
+        if img_wl is None:
+            img_wl = self._assumed_image_wavelengths(bundle, panel.image_data.shape[0])
+            if img_wl is None:
+                return
         resample = self._resolve_resample(bundle, img_wl, "image")
 
         base = os.path.splitext(os.path.basename(panel.image_path or "image"))[0]
@@ -426,11 +542,12 @@ class ApplyUI:
         panel.append_status("\n🔮 Predicting image…")
         self.btn_predict_img.setEnabled(False)
         band_name = f"Predicted {bundle.selected_property or 'value'}"
+        unc = self._uncertainty_settings_for(bundle, "image")
         self.worker = PredictImageWorker(
             bundle, panel.image_data, img_wl, panel.image_meta, out, band_name,
             resample, self.chk_mask_bg.isChecked(), self.chk_export_cube.isChecked(),
             image_path=panel.image_path, interleave=panel.image_interleave,
-            parent=panel)
+            uncertainty=unc, cmap=panel.colormap, parent=panel)
         self.worker.progressed.connect(panel.set_progress)
         self.worker.logged.connect(panel.append_status)
         self.worker.finished_ok.connect(self._on_image_done)
@@ -457,6 +574,16 @@ class ApplyUI:
                     self._apply_layer_colormap(layer)
             except Exception as e:  # noqa: BLE001
                 panel.append_status(f"  ↳ Could not add to QGIS: {e}")
+        # Per-pixel uncertainty raster (+ report figures) when produced.
+        unc_path = result.get('uncertainty_path')
+        if unc_path and self.chk_add_to_qgis.isChecked() and panel.iface is not None:
+            with contextlib.suppress(Exception):
+                name = os.path.splitext(os.path.basename(unc_path))[0]
+                panel.iface.addRasterLayer(unc_path, name)
+                panel.append_status(f"  ↳ Added to QGIS: {name}")
+        prop = (panel.bundle.selected_property if panel.bundle else None) or "value"
+        for title, fig in (result.get('uncertainty_figures') or [])[1:]:
+            panel.store_plot(f"Image - {title} - {prop}", fig)
         # Also render it in the Visualization tab.
         self._render_predicted()
         self.btn_view_img.setEnabled(True)
@@ -569,7 +696,74 @@ class ApplyUI:
         except Exception as e:  # noqa: BLE001
             panel.append_status(f"  ↳ Could not apply colormap to layer: {e}")
 
+    # ------------------------------------------------------------- uncertainty
+    def _uncertainty_settings_for(self, bundle, kind):
+        """Prediction-time settings (stock inputs) when ranges are wanted for
+        *kind* ('tabular' | 'image') and the model carries an interval model;
+        otherwise None."""
+        chk = self.chk_unc_tab if kind == "tabular" else self.chk_unc_img
+        if not chk.isChecked():
+            return None
+        if bundle.uncertainty is None:
+            self.panel.append_status(
+                "  ↳ No prediction ranges: this model was trained without uncertainty "
+                "analysis (tick 'Estimate prediction uncertainty' in step 5 (Validate) "
+                "and Run again).")
+            return None
+        raw = {'stock_enabled': self.chk_stock.isChecked()}
+        for k, ed in self.ed_stock.items():
+            raw[k] = ed.text()
+        return unc_normalize_settings(raw)
+
+    def _tabular_uncertainty(self, bundle, X_scaled, X_raw, predictions, out, prop):
+        st = self._uncertainty_settings_for(bundle, "tabular")
+        if st is None:
+            return
+        panel = self.panel
+        from . import predict
+        try:
+            figs = predict.tabular_uncertainty(
+                bundle, X_scaled, X_raw, predictions, panel.tabular_df,
+                panel.tabular_wl_cols, out, prop, st, status=panel.append_status)
+        except Exception as e:  # noqa: BLE001
+            panel.append_status(f"  ⚠ Tabular uncertainty failed: {e}")
+            return
+        for title, fig in figs[1:3]:
+            panel.store_plot(f"Unknown data - {title} - {prop}", fig)
+
     # ------------------------------------------------------------- helpers
+    def _assumed_image_wavelengths(self, bundle, n_bands):
+        """Band positions for an image whose header carries none (desktop
+        ``save_prediction`` behaviour).
+
+        Same band count as training → the training wavelengths.  Otherwise the
+        user is asked whether to assume evenly spaced bands across the training
+        range; ``None`` means the user declined.
+        """
+        import numpy as np
+        train_wl = [float(w) for w in (bundle.wavelengths or [])]
+        if len(train_wl) == n_bands:
+            return train_wl
+        if not train_wl:
+            QMessageBox.critical(self.panel, "Band Count Mismatch",
+                                 "The image header carries no wavelengths and the "
+                                 "model has no training wavelengths to fall back on.")
+            return None
+        lo, hi = min(train_wl), max(train_wl)
+        ans = QMessageBox.question(
+            self.panel, "Band Count Mismatch",
+            f"The image has {n_bands} bands, but the model was trained on "
+            f"{len(train_wl)} bands ({lo:.1f}–{hi:.1f} nm).\n\n"
+            f"The image header carries no wavelengths, so PARACUDA-NG will assume its "
+            f"bands are evenly spaced across the training range ({lo:.1f}–{hi:.1f} nm) "
+            f"and resample them onto the model's grid.\n\n"
+            f"If the image actually covers a different spectral range, predictions "
+            f"will be unreliable. Proceed?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        if ans != QMessageBox.StandardButton.Yes:
+            return None
+        return list(np.linspace(lo, hi, n_bands))
+
     def _resolve_resample(self, bundle, source_wl, context):
         """Decide whether to re-apply the model's resampling to *source_wl*."""
         from . import predict

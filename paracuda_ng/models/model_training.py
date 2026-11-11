@@ -76,18 +76,59 @@ def clamp_n_components(model, n_samples, n_features):
         params = model.get_params()
     except Exception:
         return model
-    if 'n_components' not in params or params['n_components'] is None:
-        return model
     upper = max(1, min(int(n_samples), int(n_features)))
-    try:
-        requested = int(params['n_components'])
-    except (TypeError, ValueError):
-        return model
-    if requested <= upper:
+    # Plain estimators use 'n_components'; pipelines (PCR = PCA → regressor)
+    # expose it as '<step>__n_components'.
+    updates = {}
+    for key, val in params.items():
+        if key != 'n_components' and not key.endswith('__n_components'):
+            continue
+        if val is None or isinstance(val, bool):
+            continue
+        try:
+            requested = int(val)
+        except (TypeError, ValueError):
+            continue
+        if float(val) != requested:   # fractional PCA "variance to keep" spec
+            continue
+        if requested > upper:
+            updates[key] = upper
+    if not updates:
         return model
     clamped = clone(model)
-    clamped.set_params(n_components=upper)
+    clamped.set_params(**updates)
     return clamped
+
+
+def make_pcr_estimator(pca, regressor=None):
+    """Unfitted PCA → linear-regression pipeline (principal component regression).
+
+    The GUI's "PCA" model is fitted as a separate PCA projection plus a
+    ``LinearRegression`` on the scores.  Anything that refits the model on the
+    full spectra (cross-validation, compositional coordinates) must refit BOTH
+    steps together, which this pipeline does.
+    """
+    from sklearn.pipeline import Pipeline
+    reg = LinearRegression() if regressor is None else clone(regressor)
+    return Pipeline([('pca', clone(pca)), ('regressor', reg)])
+
+
+def full_spectrum_estimator(model, pca_component=None):
+    """Estimator that maps SCALED spectra → scaled y (what CV refits).
+
+    ``model`` alone for every algorithm except PCA, where it is the score-space
+    regressor and has to be preceded by the PCA projection.
+    """
+    if pca_component is not None:
+        return make_pcr_estimator(pca_component, model)
+    return model
+
+
+def predict_full_spectrum(model, X_scaled, pca_component=None):
+    """Predict (scaled y) from scaled spectra, applying the PCA projection first
+    for PCA models."""
+    Z = pca_component.transform(X_scaled) if pca_component is not None else X_scaled
+    return np.asarray(model.predict(Z), dtype=float).ravel()
 
 
 def create_model(model_type, params, n_cores=1):
@@ -103,6 +144,10 @@ def create_model(model_type, params, n_cores=1):
             return PLSRegression(n_components=n_components)
 
         elif model_type == "PCA":
+            # NOTE: a bare PCA is a transformer, not a regressor.  Training
+            # fits it as the projection step and puts a LinearRegression on the
+            # scores; use make_pcr_estimator() wherever a single estimator
+            # with fit/predict on the spectra is needed.
             n_components = max(1, min(int(params['n_components']), 50))
             return PCA(n_components=n_components,
                       svd_solver=params['svd_solver'],
@@ -237,71 +282,87 @@ def create_model(model_type, params, n_cores=1):
     except Exception as e:
         raise Exception(f"Model creation failed: {str(e)}")
 
-def evaluate_component_count(n_comp, X_train_scaled, y_train_scaled, X_test_scaled, y_test_scaled, model_type, scaler_y):
-    """Standalone function to evaluate a specific number of components"""
-    try:
-        if model_type == "PLS-R":
-            model = PLSRegression(n_components=n_comp)
-            model.fit(X_train_scaled, y_train_scaled)
-            y_pred_scaled = model.predict(X_test_scaled)
-            
-        elif model_type == "PCA":
-            pca = PCA(n_components=n_comp)
-            X_train_pca = pca.fit_transform(X_train_scaled)
-            X_test_pca = pca.transform(X_test_scaled)
-            model = LinearRegression()
-            model.fit(X_train_pca, y_train_scaled)
-            y_pred_scaled = model.predict(X_test_pca)
-        else:
-            return n_comp, float('inf'), 0.0
-        
-        # Convert back to original scale
-        y_pred = scaler_y.inverse_transform(y_pred_scaled.reshape(-1, 1)).ravel()
-        y_test = scaler_y.inverse_transform(y_test_scaled.reshape(-1, 1)).ravel()
-        
-        rmse = np.sqrt(mean_squared_error(y_test, y_pred))
-        r2 = r2_score(y_test, y_pred)
-        
-        return n_comp, rmse, r2
-    except Exception:
-        return n_comp, float('inf'), 0.0
+def _component_estimator(model_type, n_comp):
+    if model_type == "PLS-R":
+        return PLSRegression(n_components=n_comp)
+    if model_type == "PCA":
+        return make_pcr_estimator(PCA(n_components=n_comp))
+    return None
 
-def optimize_components_parallel(X_train_scaled, y_train_scaled, X_test_scaled, y_test_scaled, 
-                               model_type, max_components, scaler_y, n_jobs):
-    """Optimize number of components using parallel processing"""
+
+def evaluate_component_counts(n_comps, X, y, folds, model_type, scaler_y):
+    """Cross-validated RMSE / R² (original y scale) for several component counts.
+
+    Every count is scored on the SAME folds of the TRAINING data only; the
+    out-of-fold predictions are pooled (RMSECV = sqrt(PRESS / n), Q²).
+    Returns ``[(n_comp, rmse, r2), ...]`` (``inf`` / ``nan`` when a fit fails).
+    """
+    y_orig = scaler_y.inverse_transform(np.asarray(y).reshape(-1, 1)).ravel()
+    out = []
+    for n_comp in n_comps:
+        try:
+            pred = np.empty(len(y), dtype=float)
+            for tr, te in folds:
+                est = _component_estimator(model_type, n_comp)
+                if est is None:
+                    raise ValueError(f"no component model for {model_type}")
+                est.fit(X[tr], y[tr])
+                pred[te] = np.asarray(est.predict(X[te]), dtype=float).ravel()
+            yp = scaler_y.inverse_transform(pred.reshape(-1, 1)).ravel()
+            rmse = float(np.sqrt(mean_squared_error(y_orig, yp)))
+            out.append((n_comp, rmse, float(r2_score(y_orig, yp))))
+        except Exception:
+            out.append((n_comp, float('inf'), float('nan')))
+    return out
+
+
+def optimize_components_parallel(X_train_scaled, y_train_scaled, model_type,
+                                 max_components, scaler_y, n_jobs, cv_folds=5,
+                                 random_state=42):
+    """Choose the PLS-R / PCR component count by K-fold CV on the TRAINING set.
+
+    The held-out test set is never used here: selecting the count on the test
+    set and then reporting test metrics would make those metrics optimistic.
+
+    Returns ``(optimal_components, components, rmse_values, r2_values)`` where
+    the RMSE / R² are cross-validated (RMSECV / Q²); ``(None, [], [], [])`` when
+    nothing could be evaluated.
+    """
     try:
-        # Create a copy of scaler_y that can be pickled
-        scaler_y_copy = StandardScaler()
-        scaler_y_copy.mean_ = scaler_y.mean_.copy()
-        scaler_y_copy.scale_ = scaler_y.scale_.copy()
-        scaler_y_copy.var_ = scaler_y.var_.copy()
-        scaler_y_copy.n_features_in_ = scaler_y.n_features_in_
-        scaler_y_copy.n_samples_seen_ = scaler_y.n_samples_seen_
-        
-        # Test different numbers of components
-        component_range = range(1, min(max_components + 1, X_train_scaled.shape[1] + 1, X_train_scaled.shape[0]))
-        
-        # Use parallel processing to evaluate different component counts.
+        from sklearn.model_selection import KFold as _KFold
+        X = np.asarray(X_train_scaled, dtype=float)
+        y = np.asarray(y_train_scaled, dtype=float).ravel()
+        n, p = X.shape
+        k = int(max(2, min(cv_folds, n)))
+        folds = list(_KFold(n_splits=k, shuffle=True,
+                            random_state=random_state).split(X))
+        min_train = min(len(tr) for tr, _ in folds)
+        upper = int(min(max_components, p, min_train))
+        component_range = list(range(1, upper + 1))
+        if not component_range:
+            return None, [], [], []
+
+        # One task per worker (not per component count): each task receives
+        # the training matrix once, instead of once per evaluated count.
+        n_jobs = max(1, int(n_jobs or 1))
+        chunks = [component_range[i::n_jobs] for i in range(n_jobs)]
+        chunks = [c for c in chunks if c]
         # max_nbytes=None disables loky's array memmapping, which on Windows can
         # leave a temp memmap folder whose cleanup races the resource_tracker and
         # spams "FileNotFoundError" warnings at shutdown.
-        results = Parallel(n_jobs=n_jobs, max_nbytes=None)(
-            delayed(evaluate_component_count)(
-                n_comp, X_train_scaled, y_train_scaled, X_test_scaled, y_test_scaled, model_type, scaler_y_copy
-            ) for n_comp in component_range
-        )
-        
-        # Extract results
+        parts = Parallel(n_jobs=len(chunks), max_nbytes=None)(
+            delayed(evaluate_component_counts)(c, X, y, folds, model_type, scaler_y)
+            for c in chunks)
+        results = sorted(r for part in parts for r in part)
+
         components = [r[0] for r in results]
         rmse_values = [r[1] for r in results]
         r2_values = [r[2] for r in results]
-        
-        # Find optimal number of components (minimum RMSE)
-        optimal_idx = np.argmin(rmse_values)
-        optimal_components = components[optimal_idx]
-        
+        if not np.any(np.isfinite(rmse_values)):
+            return None, components, rmse_values, r2_values
+        optimal_components = components[int(np.nanargmin(rmse_values))]
         return optimal_components, components, rmse_values, r2_values
-        
+
     except Exception:
         return None, [], [], []
 

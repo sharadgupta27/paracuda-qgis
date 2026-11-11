@@ -174,7 +174,7 @@ def build_qss(palette: dict) -> str:
 
     /* ---- trees / tables (ttk Treeview look) ---- */
     QTreeWidget, QTreeView, QTableWidget, QTableView, QListWidget {{
-        background-color: {CARD}; alternate-background-color: {ODD};
+        background-color: {EVEN}; alternate-background-color: {ODD};
         color: {TXT}; border: 1px solid {LINE};
         selection-background-color: {SEL}; selection-color: {TXT};
     }}
