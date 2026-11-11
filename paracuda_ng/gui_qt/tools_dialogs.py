@@ -232,7 +232,8 @@ class RandomizeDialog(QDialog):
     # ------------------------------------------------------- permutation test
     def _run_perm(self):
         from ..preprocessing.data_processing import (
-            randomize_label_test, permutation_n_components, permutation_p_value)
+            randomize_label_test, permutation_n_components, permutation_p_value,
+            integrity_cv)
         from sklearn.cross_decomposition import PLSRegression
         from sklearn.model_selection import cross_val_score
         from matplotlib.figure import Figure
@@ -250,7 +251,7 @@ class RandomizeDialog(QDialog):
                                             n_components=n_comp, cv=cv_k)
                 obs = float(np.mean(cross_val_score(
                     PLSRegression(n_components=n_comp), X, y,
-                    cv=cv_k, scoring='r2')))
+                    cv=integrity_cv(len(y), cv_k), scoring='r2')))
                 return perm, obs
 
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
@@ -350,18 +351,20 @@ class RandomizeDialog(QDialog):
                     "values). Try a larger fraction or dataset.")
                 return
 
-            from ..preprocessing.data_processing import permutation_n_components
+            from ..preprocessing.data_processing import (
+                permutation_n_components, integrity_cv)
             cv_k = min(cv_k, len(y))
             # Valid for the smallest CV training fold.
             n_comp = permutation_n_components(X.shape[0], X.shape[1], cv_k)
 
             def _compute():
+                folds = integrity_cv(len(y), cv_k)   # same folds on both sides
                 a = float(np.mean(cross_val_score(
                     PLSRegression(n_components=n_comp), X, y,
-                    cv=cv_k, scoring='r2')))
+                    cv=folds, scoring='r2')))
                 b = float(np.mean(cross_val_score(
                     PLSRegression(n_components=n_comp), X_mix, y_mix,
-                    cv=cv_k, scoring='r2')))
+                    cv=folds, scoring='r2')))
                 return a, b
 
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)

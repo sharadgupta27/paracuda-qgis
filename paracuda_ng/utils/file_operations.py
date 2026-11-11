@@ -3,7 +3,11 @@ File operations for spectral analysis
 
 @author: Sharad Kumar Gupta
 """
+import contextlib
+import importlib
 import re
+import sys
+import types
 
 import pandas as pd
 import numpy as np
@@ -522,4 +526,53 @@ def save_transfer_function(output_filename, pls, scaler_s, scaler_t,
 
 def load_transfer_function(filename):
     """Load a transfer function saved by save_transfer_function."""
-    return joblib.load(filename)
+    return load_model_bundle(filename)
+
+
+# PARACUDA-NG classes that end up inside saved .joblib bundles.  Pickle records
+# their module path, which is "validation.uncertainty" in the desktop tool and
+# "paracuda_ng.validation.uncertainty" in the Python package and QGIS plugin.
+_PICKLED_MODULES = ("validation.uncertainty",)
+
+
+def _backend_prefix():
+    """'' in the desktop tree, 'paracuda_ng.' (the package name) elsewhere."""
+    suffix = "utils.file_operations"
+    return __name__[:-len(suffix)] if __name__.endswith(suffix) else ""
+
+
+@contextlib.contextmanager
+def _foreign_module_aliases():
+    """Temporarily resolve the other distributions' module paths to this tree,
+    so a model saved by any PARACUDA-NG app loads in every other one."""
+    prefix = _backend_prefix()
+    added = []
+    try:
+        for mod in _PICKLED_MODULES:
+            try:
+                here = importlib.import_module(prefix + mod)
+            except ImportError:
+                continue
+            for alias in (mod, "paracuda_ng." + mod):
+                if alias == prefix + mod or alias in sys.modules:
+                    continue
+                parts = alias.split(".")
+                for i in range(1, len(parts) + 1):
+                    name = ".".join(parts[:i])
+                    if name not in sys.modules:
+                        sys.modules[name] = (here if i == len(parts)
+                                             else types.ModuleType(name))
+                        added.append(name)
+        yield
+    finally:
+        for name in reversed(added):
+            sys.modules.pop(name, None)
+
+
+def load_model_bundle(filename):
+    """``joblib.load`` a PARACUDA-NG model / transfer-function file saved by the
+    desktop tool, the Python package or the QGIS plugin.
+
+    Like any pickle, only load files you trust."""
+    with _foreign_module_aliases():
+        return joblib.load(filename)

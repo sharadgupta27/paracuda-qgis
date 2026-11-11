@@ -36,10 +36,11 @@ from ..preprocessing.data_processing import (
 from ..models.model_training import (
     create_model, optimize_components_parallel, parse_parameter_value,
     clamp_n_components, make_pcr_estimator, full_spectrum_estimator,
-    predict_full_spectrum,
+    predict_full_spectrum, spectral_rank,
 )
 from ..models.hyperparameter_tuning import (
     tune_hyperparameters, format_params, format_search_space, search_space_table,
+    search_n_features,
 )
 from ..models.batch_processing import (
     create_scatter_plot, create_feature_importance_plot, create_comparison_plots,
@@ -183,8 +184,10 @@ class RunContext:
         cv_folds = max(2, int(self.tune_cv))
         self.status(f"  ⚙ Tuning {model_name} hyperparameters "
                     f"(Optuna, {n_trials} trials, {cv_folds}-fold CV)...")
-        n_s, n_f = np.asarray(X_train_scaled).shape
-        self.status(f"    Search space: {format_search_space(model_name, n_f, n_s)}")
+        n_s = np.asarray(X_train_scaled).shape[0]
+        n_f = search_n_features(model_name, X_train_scaled)
+        self.status(f"    Search space: "
+                    f"{format_search_space(model_name, n_f, n_s, cv_folds)}")
         best_params, best_rmse, _study, msg = tune_hyperparameters(
             model_name, base_params, X_train_scaled, y_train_scaled,
             n_trials=n_trials, n_cores=max(1, self.n_cores), cv_folds=cv_folds)
@@ -362,26 +365,37 @@ def train_one(ctx: RunContext, property_name, model_name, progress_base,
         ctx.progress(progress_base + progress_range * 0.4, f"Training {model_name}...")
         params = _resolve_params(ctx, model_name)
 
+        component_optimization_results = None
         if ctx.optimize_components and model_name == "PLS-R":
-            max_components = min(50, X_train.shape[1], X_train.shape[0] - 1)
+            max_components = min(50, spectral_rank(X_train_scaled), X_train.shape[0] - 1)
             # Chosen by CV on the training set - never on the test set.
-            optimal_components, _, _, _ = optimize_components_parallel(
-                X_train_scaled, y_train_scaled,
-                model_name, max_components, scaler_y, n_cores)
+            optimal_components, components, rmse_values, r2_values = \
+                optimize_components_parallel(
+                    X_train_scaled, y_train_scaled,
+                    model_name, max_components, scaler_y, n_cores)
             if optimal_components is not None:
                 params['n_components'] = optimal_components
+                component_optimization_results = {
+                    'Components': components,
+                    'RMSE': rmse_values,       # RMSECV on the training set
+                    'R2_Score': r2_values,     # Q² on the training set
+                    'optimal_components': optimal_components}
+                ctx.status(f"Optimal components: {optimal_components}")
 
         tuned_params, search_space = {}, None
         if tune:
             tuned_params, _rmse = ctx.maybe_tune(
                 model_name, params, X_train_scaled, y_train_scaled)
             params.update(tuned_params)
-            n_s, n_f = X_train_scaled.shape
-            search_space = search_space_table(model_name, n_f, n_s)
+            n_s = X_train_scaled.shape[0]
+            n_f = search_n_features(model_name, X_train_scaled)
+            search_space = search_space_table(model_name, n_f, n_s,
+                                              max(2, int(ctx.tune_cv)))
 
         trained_model = create_model(model_name, params, n_cores)
         trained_model = clamp_n_components(
-            trained_model, X_train_scaled.shape[0], X_train_scaled.shape[1])
+            trained_model, X_train_scaled.shape[0], X_train_scaled.shape[1],
+            X=X_train_scaled)
 
         pca_component = None
         if model_name == "PCA":
@@ -464,6 +478,7 @@ def train_one(ctx: RunContext, property_name, model_name, progress_base,
             'wavelengths': current_wavelengths, 'correlations': correlations,
             'params': params, 'tuned_params': tuned_params,
             'hyperparameter_search_space': search_space, 'cv_results': cv_results,
+            'component_optimization_results': component_optimization_results,
             'preprocessing': active_preprocess, 'preprocessing_kwargs': preprocess_kwargs,
             'model_type': model_name, 'property_name': property_name,
             'uncertainty': unc_result,
@@ -486,7 +501,9 @@ def compute_uncertainty(ctx, model, pca_component, scaler_X, scaler_y, X_train_s
     if not st.get('methods'):
         ctx.status("  ↳ Uncertainty analysis enabled but no method selected.")
         return None
-    st['cv_folds'] = unc_cv_folds_for(ctx.cv_strategy, ctx.cv_params, len(y_train))
+    # Normalised like the desktop does, so the fold count is clamped the same way.
+    st = unc_normalize_settings(
+        {**st, 'cv_folds': unc_cv_folds_for(ctx.cv_strategy, ctx.cv_params, len(y_train))})
     ctx.status(f"\n⊕ Uncertainty analysis for {model_name} - {property_name} "
                f"({', '.join(UNC_SHORT[m] for m in st['methods'])})")
     try:
@@ -681,15 +698,18 @@ def run_single(ctx: RunContext, output_path: str) -> None:
     results_data = {
         'y_test': result['y_test'], 'y_pred': result['y_pred'],
         'test_r2': result['test_r2'], 'test_rmse': result['test_rmse'],
+        'test_rmsep': result['test_rmse'],
         'test_mae': result['test_mae'],
+        'test_rpd': result['test_rpd'], 'test_nrmsep': result['test_nrmsep'],
         'confidence_intervals': result['confidence_intervals'],
         'train_r2': result['train_r2'], 'train_rmse': result['train_rmse'],
+        'train_rpd': result['train_rpd'], 'train_nrmsep': result['train_nrmsep'],
         'test_size': ctx.test_size, 'selected_property': prop,
         'preprocessing': result['preprocessing'], 'n_cores': ctx.n_cores,
         'model_type': model_type, 'filtered_wavelengths': result['wavelengths'],
         'correlations': result['correlations'], 'params': result['params'],
         'tuned_params': result['tuned_params'], 'cv_results': result['cv_results'],
-        'component_optimization_results': None,
+        'component_optimization_results': result.get('component_optimization_results'),
         'export_stats': ctx.export_stats,
         'data_stats': _data_stats(ctx, prop) if ctx.export_stats else None,
         'model': result['model'], 'wavelengths_used': result['wavelengths'],
@@ -1046,7 +1066,7 @@ def run_compositional(ctx: RunContext, output_path: str) -> None:
         if ctx.model_type == "PCA":
             # A bare PCA cannot predict; refit it as PCA → regression.
             mdl = make_pcr_estimator(mdl)
-        mdl = clamp_n_components(mdl, Xtr_s.shape[0], Xtr_s.shape[1])
+        mdl = clamp_n_components(mdl, Xtr_s.shape[0], Xtr_s.shape[1], X=Xtr_s)
         mdl.fit(Xtr_s, sy.transform(Ztr[:, j:j + 1]).ravel())
         zp = np.asarray(mdl.predict(Xte_s)).ravel()
         Zte_pred[:, j] = sy.inverse_transform(zp.reshape(-1, 1)).ravel()

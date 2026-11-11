@@ -60,8 +60,53 @@ def parse_hidden_layers(value, default=(64, 32)):
     return tuple(sizes) if sizes else tuple(default)
 
 
-def clamp_n_components(model, n_samples, n_features):
+PLS_DEFAULT_COMPONENTS = 32
+
+
+def default_pls_components(n_bands):
+    """Default PLS-R component count for a dataset with *n_bands* bands.
+
+    The parameter-table default (32), capped at the band count.  Every GUI uses
+    this once data is loaded, so the desktop tool and the QGIS plugin start from
+    the same model."""
+    try:
+        n = int(n_bands)
+    except (TypeError, ValueError):
+        return PLS_DEFAULT_COMPONENTS
+    return max(1, min(PLS_DEFAULT_COMPONENTS, n)) if n > 0 else PLS_DEFAULT_COMPONENTS
+
+
+# Singular values below this fraction of the largest carry no signal: a
+# component along such a direction only fits rounding noise.
+RANK_RTOL = 1e-10
+
+
+def spectral_rank(X):
+    """Numerical rank of a (scaled) spectra matrix.
+
+    Smoothing, derivatives, SNV, continuum removal and band binning leave
+    fewer independent directions than bands.  A PLS/PCA component count above
+    this rank fits rounding noise: the coefficients explode (1e12 and more) and
+    the predictions change with the BLAS build.  The relative tolerance is far
+    from both real signal and rounding, so every platform finds the same rank.
+    """
+    X = np.asarray(X, dtype=float)
+    if X.ndim != 2 or min(X.shape) == 0:
+        return 0
+    try:
+        s = np.linalg.svd(np.nan_to_num(X), compute_uv=False)
+    except np.linalg.LinAlgError:
+        return int(min(X.shape))
+    if s.size == 0 or not s[0] > 0:
+        return 1
+    return max(1, int((s > s[0] * RANK_RTOL).sum()))
+
+
+def clamp_n_components(model, n_samples, n_features, X=None):
     """Clamp a decomposition estimator's ``n_components`` to what the data allows.
+
+    With the training matrix ``X`` the bound is also its numerical rank
+    (:func:`spectral_rank`), so no component is fitted to rounding noise.
 
     PLS / PCA require ``n_components <= min(n_samples, n_features)``.  A user-set
     or default count (e.g. 50, or ``len(wavelengths)``) can exceed that bound once
@@ -77,6 +122,10 @@ def clamp_n_components(model, n_samples, n_features):
     except Exception:
         return model
     upper = max(1, min(int(n_samples), int(n_features)))
+    rank_needed = X is not None and any(
+        k == 'n_components' or k.endswith('__n_components') for k in params)
+    if rank_needed:
+        upper = max(1, min(upper, spectral_rank(X)))
     # Plain estimators use 'n_components'; pipelines (PCR = PCA → regressor)
     # expose it as '<step>__n_components'.
     updates = {}

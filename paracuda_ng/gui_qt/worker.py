@@ -209,6 +209,9 @@ class PredictImageWorker(QThread):
             n_bg = int((~valid_mask).sum()) if valid_mask is not None else 0
             if n_bg:
                 self.logged.emit(f"  ↳ Masked {n_bg} background/no-data pixel(s).")
+            from ..utils import image_processing as _imgproc
+            for msg in _imgproc.last_warnings:
+                self.logged.emit(f"  ⚠ {msg}")
             self.progressed.emit(70, "Writing prediction…")
             predicted_image = predict.write_prediction_image(
                 predictions, original_shape, self.image_meta, self.out_path,

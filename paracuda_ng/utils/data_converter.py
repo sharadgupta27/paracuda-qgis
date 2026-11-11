@@ -960,10 +960,11 @@ def get_sheet_names(path):
                 book = zf.read('xl/workbook.xml').decode('utf-8', 'replace')
             names = re.findall(r'<sheet[^>]*\bname="([^"]*)"', book)
             if names:
-                # Undo the XML entity escaping in sheet names.
-                return [n.replace('&amp;', '&').replace('&lt;', '<')
-                         .replace('&gt;', '>').replace('&quot;', '"')
-                         .replace('&apos;', "'") for n in names]
+                # Undo the XML entity escaping in sheet names in ONE pass
+                # (replacing '&amp;' first would turn a literal "&lt;" in a
+                # name into "<"), including numeric character references.
+                import html
+                return [html.unescape(n) for n in names]
     xl = pd.ExcelFile(path)
     try:
         return list(xl.sheet_names)

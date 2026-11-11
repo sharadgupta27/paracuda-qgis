@@ -157,6 +157,22 @@ WHATS_NEW = [
     ("2.0.0 - Tooltips", [
         "Hover over any button, checkbox, drop-down or field for a short explanation.",
     ]),
+    ("2.0.0 - Corrected methods (results can change)", [
+        "Continuum Removal divides by the upper convex hull, and linear Baseline "
+        "Correction subtracts the lower convex hull. Models saved with 1.x keep "
+        "their original transform when loaded.",
+        "PLS-R never fits more components than the spectra support (their numerical "
+        "rank); the default count is 32, capped at the number of bands.",
+        "Optimize Components chooses by cross-validation on the training set; "
+        "Leave-One-Out reports pooled RMSE and R²; a failed CV shows no result "
+        "instead of 0.",
+        "The integrity tests use shuffled folds, so a file sorted by site or value "
+        "no longer looks like 'no signal'.",
+        "A warning appears when an image or table is on a different scale from the "
+        "training spectra (for example 0-10000 instead of 0-1).",
+        "The desktop tool, the Python package and this plugin give bit-identical "
+        "results on the same data and settings.",
+    ]),
     ("1.0.0 - now a native QGIS plugin", [
         "The full 7-step PARACUDA-NG workflow rebuilt in Qt as a dockable QGIS panel.",
         "Apply-to-image reads a loaded QGIS raster layer and writes the prediction "

@@ -511,9 +511,11 @@ rather than flattened.
 - Parameters:
   • `baseline_method` - 'linear' (default) or 'polynomial'
   • `degree` (polynomial only, default 3)
-- linear: endpoints are the minimum of the first and last 5% of bands, so a
-  strong peak at the very first or last band cannot inflate the baseline.
-  Fully vectorised across samples.
+- linear: the rubber-band baseline - the lower convex hull of each spectrum
+  over the wavelength axis, a piecewise-linear line that rests on the
+  spectrum's outermost minima and never rises above it, so no absorption
+  feature is clipped. Fully vectorised across samples. (Models saved before
+  this change keep their original chord baseline when loaded.)
 - polynomial: fits a degree-`d` polynomial through per-segment local minima
   (at least 6 anchors); `d` is clamped to `n_anchors − 1`.
 - In both cases the baseline is clamped so it never exceeds the spectrum, and
@@ -1461,10 +1463,11 @@ isolating the true absorption features.
 **Method Options:**
 
 **Linear Baseline**
-- Uses the minimum reflectance in the first and last 5% of bands as anchor points
-- Fits a straight line between them
-- Subtracts line from the spectrum
-- Best for: simple tilt correction
+- The "rubber band": the lower convex hull of each spectrum over wavelength
+- Piecewise linear, touching the spectrum only at its outermost minima and
+  never above it, so absorption features keep their full depth
+- Subtracts the hull from the spectrum (the result is ≥ 0)
+- Best for: tilt and broad convex backgrounds
 
 **Polynomial Baseline**
 - Detects lower-envelope anchor points (local minima along the spectrum)

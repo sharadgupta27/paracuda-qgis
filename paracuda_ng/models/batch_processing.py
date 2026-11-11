@@ -263,9 +263,13 @@ def suggest_best_model(results_dict):
             {'strong': 15.0, 'mild': 7.0}).fillna(0.0)
         comparison_df['Score'] -= penalty
     
-    # Bonus for low RMSE (normalized)
-    if comparison_df['Test_RMSE'].max() > 0:
-        rmse_normalized = 1 - (comparison_df['Test_RMSE'] / comparison_df['Test_RMSE'].max())
+    # Bonus for low RMSE (normalized by the worst FINITE RMSE: a failed model's
+    # inf would otherwise make every working model's bonus identical).
+    rmse = pd.to_numeric(comparison_df['Test_RMSE'], errors='coerce').astype(float)
+    finite = np.isfinite(rmse)
+    rmse_max = float(rmse[finite].max()) if finite.any() else 0.0
+    if rmse_max > 0:
+        rmse_normalized = (1 - rmse / rmse_max).where(finite, 0.0)
         comparison_df['Score'] += rmse_normalized * 10
     
     # Sort by score

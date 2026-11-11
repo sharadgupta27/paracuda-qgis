@@ -12,6 +12,7 @@ scaffolded and filled in over Phases 3-4.
 from __future__ import annotations
 
 import contextlib
+import copy
 import multiprocessing
 
 from qgis.PyQt.QtWidgets import (
@@ -30,6 +31,7 @@ from ..preprocessing.data_processing import (
 from . import controller
 from .dialogs import PropertySelectionDialog, MultiSelectDialog
 from .model_config import MODEL_PARAMS, MODEL_NAMES
+from ..models.model_training import default_pls_components
 from .worker import load_dataframe_async
 
 _FWHM_METHODS = {"Gaussian SRF", "Empirical SRF", "Band Averaging"}
@@ -717,11 +719,25 @@ class WizardSteps:
         self._loader = load_dataframe_async(
             panel, path, on_ok, reader=controller.read_dataframe, on_fail=on_fail)
 
+    def _params_table(self):
+        """This panel's copy of MODEL_PARAMS (data-dependent defaults live here)."""
+        tbl = getattr(self, '_model_params', None)
+        if tbl is None:
+            tbl = self._model_params = copy.deepcopy(MODEL_PARAMS)
+        return tbl
+
     def _apply_loaded_dataset(self, ds, path):
         """Wire a freshly parsed dataset into the panel (runs on the UI thread)."""
         panel = self.panel
         panel.ds = ds
         panel.selected_properties = []
+        # Default PLS-R component count: the table default capped at the band
+        # count (shared rule - the desktop tool does the same on load).
+        n_comp = str(default_pls_components(len(ds.wavelengths)))
+        self._params_table()["PLS-R"]["params"]["n_components"]["default"] = n_comp
+        w = getattr(self, '_model_param_widgets', {}).get("n_components")
+        if w is not None and w[1] != "combobox":
+            w[0].setText(n_comp)
         panel.clear_plots()
 
         panel.append_status(f"Loaded file: {ds.input_filename}")
@@ -986,7 +1002,7 @@ class WizardSteps:
                 w.deleteLater()
         self._model_param_widgets = {}
         model = self.combo_model.currentText()
-        params = MODEL_PARAMS.get(model, {}).get("params", {})
+        params = self._params_table().get(model, {}).get("params", {})
         row = col = 0
         for pname, pinfo in params.items():
             lbl = QLabel(pinfo.get("label", pname))
@@ -1174,7 +1190,7 @@ class WizardSteps:
 
         ctx.model_type = self.combo_model.currentText()
         ctx.model_param_values = self.read_model_param_values()
-        ctx.model_params_config = MODEL_PARAMS
+        ctx.model_params_config = self._params_table()
         ctx.batch_mode = self.radio_batch.isChecked()
         ctx.selected_models = list(panel.selected_models)
         ctx.auto_select_best = self.chk_auto_select.isChecked()

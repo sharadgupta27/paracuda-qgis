@@ -518,7 +518,8 @@ def ensure_msc_reference(spectra, method, kwargs, fit_rows=None):
 # Methods whose transform depends on the band positions (wavelengths), not just
 # the band order.  The model's input grid is stored in their kwargs at training
 # time so prediction uses exactly the same geometry.
-GRID_PREPROCESS_METHODS = {"Continuum Removal", "First Derivative", "Second Derivative"}
+GRID_PREPROCESS_METHODS = {"Continuum Removal", "First Derivative", "Second Derivative",
+                           "Baseline Correction"}
 
 
 def ensure_grid_kwargs(method, kwargs, wavelengths):
@@ -536,11 +537,15 @@ def ensure_grid_kwargs(method, kwargs, wavelengths):
         kwargs['wavelengths'] = [float(w) for w in np.asarray(wavelengths, dtype=float).ravel()]
     if m == "Continuum Removal":
         kwargs.setdefault('continuum', 'convex_hull')
+    if m == "Baseline Correction":
+        kwargs.setdefault('baseline', 'convex_hull')
     return kwargs
 
 
 # Marker for models saved before continuum removal used the convex hull.
 LEGACY_CONTINUUM = 'legacy_max'
+# Marker for models saved before the linear baseline used the lower convex hull.
+LEGACY_BASELINE = 'legacy_chord'
 
 
 def upgrade_legacy_preprocess_kwargs(method, kwargs):
@@ -553,9 +558,11 @@ def upgrade_legacy_preprocess_kwargs(method, kwargs):
     Returns the (possibly new) kwargs dict.
     """
     kwargs = dict(kwargs or {})
-    if (normalize_preprocess_method(method) == "Continuum Removal"
-            and 'continuum' not in kwargs):
+    m = normalize_preprocess_method(method)
+    if m == "Continuum Removal" and 'continuum' not in kwargs:
         kwargs['continuum'] = LEGACY_CONTINUUM
+    if m == "Baseline Correction" and 'baseline' not in kwargs:
+        kwargs['baseline'] = LEGACY_BASELINE
     return kwargs
 
 
@@ -842,11 +849,20 @@ def preprocess_spectra(spectra, method, **kwargs):
                 return np.array(anchors_idx, dtype=float), sp[anchors_idx]
 
             if baseline_method == 'linear':
-                # Vectorised rubber-band baseline - no Python loop over samples.
-                # Use the minimum of the first/last 5% of bands as endpoint anchors
-                # so a strong peak at band 0 or n-1 cannot inflate the baseline.
                 if n == 1:
                     return np.zeros_like(spectra, dtype=float)
+                if kwargs.get('baseline') != LEGACY_BASELINE:
+                    # Rubber-band baseline: the LOWER convex hull of each
+                    # spectrum over the wavelength axis - piecewise linear,
+                    # touching the spectrum at its outermost minima and never
+                    # above it, so no absorption feature is clipped.
+                    Xf = np.asarray(spectra, dtype=float)
+                    hull = -_upper_hull_envelope(-Xf, _band_axis(Xf, kwargs))
+                    return np.maximum(Xf - hull, 0.0)
+                # Legacy transform (models saved before the convex-hull fix,
+                # flagged on load by upgrade_legacy_preprocess_kwargs),
+                # reproduced exactly: a chord between the minima of the first /
+                # last 5 % of bands, clamped to the spectrum.
                 edge = max(1, n // 20)
                 left_vals = np.min(spectra[:, :edge], axis=1)              # (n_samples,)
                 right_vals = np.min(spectra[:, max(0, n - edge):], axis=1)  # (n_samples,)
@@ -1283,7 +1299,7 @@ def srf_convolve_spectra(X, original_wavelengths, centers, fwhms):
     except Exception as e:
         error_msg = f"SRF convolution failed: {str(e)}\n\n"
         error_msg += "Possible solutions:\n"
-        error_msg += "1. Use 'Interpolation' resampling instead of 'SRF Convolution'\n"
+        error_msg += "1. Use 'Linear Interpolation' instead of a bandwidth-aware (SRF) method\n"
         error_msg += "2. Reduce the wavelength range (Min/Max Wave)\n"
         error_msg += "3. Check for missing or invalid spectral data"
         raise ValueError(error_msg)
@@ -1976,15 +1992,30 @@ def randomize_label_test(X, y, n_permutations=100, n_components=5, cv=5):
     # both sides use the SAME model.
     n_comp = permutation_n_components(X.shape[0], X.shape[1], cv_k, n_components)
     model = PLSRegression(n_components=n_comp)
+    folds = integrity_cv(len(y), cv_k)
     rng = np.random.RandomState(42)
     perm_r2 = []
     for _ in range(n_permutations):
         y_perm = rng.permutation(y)
         scores = cross_val_score(model, X, y_perm,
-                                 cv=cv_k,
+                                 cv=folds,
                                  scoring='r2')
         perm_r2.append(float(np.mean(scores)))
     return perm_r2
+
+
+def integrity_cv(n_samples, cv, random_state=42):
+    """The K-Fold splitter shared by the integrity tools (label permutation and
+    spectral mixing), for the observed AND the perturbed fits.
+
+    Shuffled with a fixed seed: an integer ``cv`` means *unshuffled* K-Fold,
+    which on a file sorted by site, depth or property value makes every fold
+    extrapolate - the observed R² then collapses and the test wrongly reports
+    "no signal".  The same seed gives the same folds on both sides.
+    """
+    from sklearn.model_selection import KFold
+    k = max(2, min(int(cv), int(n_samples)))
+    return KFold(n_splits=k, shuffle=True, random_state=random_state)
 
 
 def permutation_n_components(n_samples, n_features, cv, n_components=5):

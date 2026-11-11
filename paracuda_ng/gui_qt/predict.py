@@ -22,10 +22,11 @@ from ..preprocessing.data_processing import (
 )
 from ..utils.image_processing import (
     read_geospatial_image, process_image_for_prediction, save_prediction_image,
-    save_cube_image, open_image_filetypes, save_band_stack,
+    save_cube_image, open_image_filetypes, save_band_stack, tabular_scale_warning,
 )
 from ..utils.file_operations import (
     save_unknown_predictions_to_excel, save_resampled_tabular_to_excel,
+    load_model_bundle,
 )
 
 
@@ -75,7 +76,8 @@ class ModelBundle:
 
 
 def load_bundle(path: str) -> dict:
-    return joblib.load(path)
+    # Also opens models saved by the desktop tool and the Python package.
+    return load_model_bundle(path)
 
 
 def save_bundle(data: dict, path: str) -> None:
@@ -209,6 +211,9 @@ def _prepare_unknown(bundle, unknown_df, wl_nm, wl_cols, resample, status):
     export_matrix = X.copy()
 
     method = bundle.preprocessing
+    scale_msg = tabular_scale_warning(X[~empty_rows], method, bundle.scaler_X)
+    if scale_msg:
+        status(f"  ⚠ {scale_msg}")
     if method not in ("No Preprocessing", "Spectral Outlier Removal", ""):
         X = preprocess_spectra(X, method, **bundle.preprocessing_kwargs)
     status(f"  ↳ Preprocessing applied (from model): {method}"

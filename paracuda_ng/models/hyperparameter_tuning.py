@@ -13,7 +13,7 @@ model is constructed.
 import contextlib
 import numpy as np
 
-from .model_training import create_model
+from .model_training import create_model, spectral_rank
 
 # Heavy libs imported lazily (see utils/lazy_imports.py); Optuna / scikit-learn
 # load on the first tuning run rather than at GUI startup.
@@ -53,20 +53,40 @@ def suggest_from_distribution(trial, name, dist):
     raise ValueError(f"Unsupported distribution for {name}")
 
 
-def get_search_space(model_type, n_features, n_samples):
+def _min_fold_train(n_samples, cv_folds):
+    """Size of the smallest training fold of a ``cv_folds``-fold K-Fold split."""
+    n = int(n_samples)
+    k = int(max(2, min(int(cv_folds), n))) if n >= 2 else 2
+    return n - int(np.ceil(n / k))
+
+
+def search_n_features(model_type, X):
+    """Feature count that bounds the search space: the numerical rank of the
+    training spectra for PLS-R (components beyond it fit noise), else the
+    column count."""
+    X = np.asarray(X)
+    return spectral_rank(X) if model_type == "PLS-R" else int(X.shape[1])
+
+
+def get_search_space(model_type, n_features, n_samples, cv_folds=None):
     """Return the Optuna search space (name -> distribution) for a GUI model.
 
     Only the tunable hyperparameters are returned; any remaining constructor
     arguments come from the model's current GUI defaults.  ``n_features`` and
-    ``n_samples`` bound data-dependent ranges (e.g. PLS components).
+    ``n_samples`` bound data-dependent ranges (e.g. PLS components);
+    ``cv_folds`` (the inner CV of the search) bounds them by the smallest
+    training fold, where every candidate is actually fitted.
     """
     F = optuna.distributions.FloatDistribution
     Int = optuna.distributions.IntDistribution
     C = optuna.distributions.CategoricalDistribution
 
     if model_type == "PLS-R":
-        # n_components cannot exceed the number of features or samples.
-        hi = int(min(30, n_features, max(2, n_samples - 1)))
+        # n_components cannot exceed the features or the samples of the
+        # smallest inner-CV training fold - larger counts could only fail.
+        n_fit = (_min_fold_train(n_samples, cv_folds) if cv_folds
+                 else int(n_samples) - 1)
+        hi = int(min(30, n_features, max(2, n_fit)))
         if hi < 2:
             return {}
         return {"n_components": Int(2, hi)}
@@ -164,12 +184,13 @@ def tune_hyperparameters(model_type, base_params, X_train, y_train,
     _ensure_optuna_quiet()
     X_train = np.asarray(X_train)
     y_train = np.asarray(y_train).ravel()
-    n_samples, n_features = X_train.shape
+    n_samples = X_train.shape[0]
+    n_features = search_n_features(model_type, X_train)
 
     if model_type in NON_TUNABLE_MODELS:
         return {}, None, None, f"{model_type} has no tunable hyperparameters."
 
-    space = get_search_space(model_type, n_features, n_samples)
+    space = get_search_space(model_type, n_features, n_samples, cv_folds=cv_folds)
     if not space:
         return {}, None, None, f"No tunable hyperparameters available for {model_type}."
 
@@ -235,9 +256,10 @@ def _describe_distribution(dist):
     return "?", str(dist), ""
 
 
-def search_space_table(model_type, n_features, n_samples):
-    """Return the Optuna search space as a list of row dicts (for Excel export)."""
-    space = get_search_space(model_type, n_features, n_samples)
+def search_space_table(model_type, n_features, n_samples, cv_folds=3):
+    """Return the Optuna search space as a list of row dicts (for Excel export).
+    ``cv_folds`` is the inner CV of the search (as passed to tune_hyperparameters)."""
+    space = get_search_space(model_type, n_features, n_samples, cv_folds=cv_folds)
     rows = []
     for name, dist in space.items():
         kind, rng, scale = _describe_distribution(dist)
@@ -246,9 +268,9 @@ def search_space_table(model_type, n_features, n_samples):
     return rows
 
 
-def format_search_space(model_type, n_features, n_samples):
+def format_search_space(model_type, n_features, n_samples, cv_folds=3):
     """Compact one-line search-space string for the status log."""
-    space = get_search_space(model_type, n_features, n_samples)
+    space = get_search_space(model_type, n_features, n_samples, cv_folds=cv_folds)
     if not space:
         return "(no tunable hyperparameters)"
     parts = []

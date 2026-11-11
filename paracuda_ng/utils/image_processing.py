@@ -321,6 +321,56 @@ def _reflectance_scale_factor(envi_tags, path):
         return None
     return v if np.isfinite(v) and v > 0 and v != 1.0 else None
 
+# Preprocessing methods whose output keeps the raw reflectance magnitude, so the
+# fitted scaler's mean spectrum (``scaler_X.mean_``) is the training spectra's
+# own level and an image can be checked against it.
+_RAW_MAGNITUDE_METHODS = (None, "", "No Preprocessing", "Smoothing",
+                          "Spectral Outlier Removal")
+# An image whose typical value differs from the training spectra by more than
+# this factor is almost certainly on another scale (×100 percent, ×10000 DN).
+_MAGNITUDE_RATIO = 30.0
+
+# Advisory messages from the last process_image_for_prediction call (e.g. a
+# reflectance-scale mismatch); the GUIs print them after a prediction.
+last_warnings = []
+
+
+def reflectance_scale_warning(image_level, training_level):
+    """Message when the image and the training spectra are on different scales
+    (e.g. reflectance 0-1 vs scaled integers 0-10000), else ``None``."""
+    try:
+        a, b = abs(float(image_level)), abs(float(training_level))
+    except (TypeError, ValueError):
+        return None
+    if not (np.isfinite(a) and np.isfinite(b)) or a <= 0 or b <= 0:
+        return None
+    ratio = a / b
+    if 1.0 / _MAGNITUDE_RATIO <= ratio <= _MAGNITUDE_RATIO:
+        return None
+    factor = 10.0 ** round(np.log10(ratio))
+    return (f"The image values (median {a:.4g}) are about {ratio:.3g}× the training "
+            f"spectra (median {b:.4g}) - the image looks like it is on another "
+            f"reflectance scale (≈ ×{factor:g}). Predictions from mismatched "
+            f"scales are not meaningful: rescale the image (or the training data) "
+            f"to the same units first.")
+
+
+def tabular_scale_warning(X_model_grid, preprocessing_method, scaler_X):
+    """:func:`reflectance_scale_warning` for unknown TABULAR spectra (already on
+    the model grid, before preprocessing); ``None`` when the check does not
+    apply (the preprocessing changes the magnitude) or the scales agree."""
+    if (preprocessing_method not in _RAW_MAGNITUDE_METHODS
+            or getattr(scaler_X, 'mean_', None) is None):
+        return None
+    X = np.asarray(X_model_grid, dtype=float)
+    X = X[np.isfinite(X)]
+    if X.size == 0:
+        return None
+    msg = reflectance_scale_warning(np.median(X), np.median(np.asarray(scaler_X.mean_)))
+    return msg.replace("The image values", "The data values").replace(
+        "the image looks like it is", "the data look like they are").replace("rescale the image", "rescale the data")         if msg else None
+
+
 def process_image_for_prediction(image_data, wavelengths, preprocessing_method,
                                 scaler_X, filtered_wavelengths, new_wavelengths=None,
                                 preprocess_kwargs=None, resample_method="Linear Interpolation",
@@ -385,6 +435,8 @@ def process_image_for_prediction(image_data, wavelengths, preprocessing_method,
         reflectance on the model grid (NaN at background pixels) for validation
         - or ``None`` when ``return_cube`` is False.
     """
+    global last_warnings
+    last_warnings = []
     try:
         if preprocess_kwargs is None:
             preprocess_kwargs = {}
@@ -503,6 +555,7 @@ def process_image_for_prediction(image_data, wavelengths, preprocessing_method,
                                                 "Spectral Outlier Removal")
 
         step = max(1, int(chunk_pixels))
+        level_parts = []          # (median, n) per chunk on the model grid
         for s in range(0, n_px, step):
             e = min(s + step, n_px)
             # Only this chunk of the kept bands is copied - the per-pixel
@@ -535,6 +588,7 @@ def process_image_for_prediction(image_data, wavelengths, preprocessing_method,
                                          srf_table=srf_table)
             if cube is not None:
                 cube[s + rows] = block
+            level_parts.append((float(np.median(block)), block.shape[0]))
             raw_block = block if predict_fn_raw else None
             if apply_pp:
                 block = preprocess_spectra(block, preprocessing_method, **preprocess_kwargs)
@@ -555,6 +609,18 @@ def process_image_for_prediction(image_data, wavelengths, preprocessing_method,
         if not valid.any():
             raise Exception("No pixel passed the validity checks (all background, "
                             "no-data or saturated within the model's bands).")
+
+        if (preprocessing_method in _RAW_MAGNITUDE_METHODS and level_parts
+                and getattr(scaler_X, 'mean_', None) is not None):
+            meds = np.array([m for m, _ in level_parts])
+            wts = np.array([w for _, w in level_parts], dtype=float)
+            order = np.argsort(meds)
+            cum = np.cumsum(wts[order])
+            img_level = meds[order][np.searchsorted(cum, 0.5 * cum[-1])]
+            msg = reflectance_scale_warning(img_level,
+                                            np.median(np.asarray(scaler_X.mean_)))
+            if msg:
+                last_warnings.append(msg)
 
         result = predictions if predict_fn is not None else scaled_out
         return result, original_shape, valid, cube, out_wl

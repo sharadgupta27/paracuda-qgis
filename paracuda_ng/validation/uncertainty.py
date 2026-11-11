@@ -221,7 +221,8 @@ def normalize_settings(raw=None):
     else:
         s['sigma_x'] = _num(sx, 0.0, 0.0)
     s['mc_draws'] = int(_num(raw.get('mc_draws', s['mc_draws']), 20, 5, 500))
-    s['cv_folds'] = int(_num(raw.get('cv_folds', s['cv_folds']), 5, 2, 50))
+    # Up to 100 so cv_folds_for's true Leave-One-Out (n_train <= 100) survives.
+    s['cv_folds'] = int(_num(raw.get('cv_folds', s['cv_folds']), 5, 2, 100))
     s['stock_enabled'] = bool(raw.get('stock_enabled', False))
     for key, lo, hi in (('bd', 0.01, 5.0), ('u_bd', 0.0, 5.0),
                         ('depth', 0.1, 1000.0), ('u_depth', 0.0, 1000.0),
@@ -613,7 +614,9 @@ def _conformal_q(abs_sorted, level):
     When ⌈(n+1)·level⌉ > n the exact interval is unbounded; the largest
     residual is used instead and :func:`run_uncertainty_analysis` warns."""
     n = abs_sorted.size
-    k = int(math.ceil((n + 1) * level))
+    # The epsilon keeps binary rounding of (n+1)·level (e.g. 19.000000000000004)
+    # from skipping to the next order statistic.
+    k = int(math.ceil((n + 1) * level - 1e-9))
     return float(abs_sorted[min(max(k, 1), n) - 1])
 
 
@@ -883,8 +886,11 @@ def _evaluate_split(um, Xs, y, yhat, X_raw, spec_var=None):
             verdict = "over-covers"
         else:
             verdict = "OK"
+        # Kolmogorov-Smirnov distance of the PIT values from Uniform(0, 1):
+        # D = max_i max(i/n - u_(i), u_(i) - (i-1)/n) = 1/(2n) + max|u_(i) - (i-½)/n|.
         ecdf = np.sort(pit)
-        ks = float(np.max(np.abs(ecdf - (np.arange(1, n + 1) - 0.5) / n))) if n else float('nan')
+        ks = (float(0.5 / n + np.max(np.abs(ecdf - (np.arange(1, n + 1) - 0.5) / n)))
+              if n else float('nan'))
         split['methods'][key] = {
             'lower': lo, 'upper': hi, 'sigma': um.sigma_equivalent(dist, lo, hi),
             'inside': inside, 'pit': pit, 'crps': crps, 'interval_score': iscore,
@@ -900,13 +906,14 @@ def _evaluate_split(um, Xs, y, yhat, X_raw, spec_var=None):
 
 
 def _spearman(a, b):
+    """Spearman rank correlation with average ranks for ties (interval widths
+    are often tied - e.g. leverage intervals of samples with equal h)."""
+    from scipy.stats import rankdata
     a = np.asarray(a, float)
     b = np.asarray(b, float)
     if a.size < 3 or np.ptp(a) == 0 or np.ptp(b) == 0:
         return float('nan')
-    ra = np.argsort(np.argsort(a))
-    rb = np.argsort(np.argsort(b))
-    return float(np.corrcoef(ra, rb)[0, 1])
+    return float(np.corrcoef(rankdata(a), rankdata(b))[0, 1])
 
 
 def run_uncertainty_analysis(model, scaler_X, scaler_y, X_train_s, y_train,

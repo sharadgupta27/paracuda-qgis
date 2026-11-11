@@ -76,6 +76,10 @@ To refresh the vendored backend without building a ZIP:
 python tools/sync_backend.py
 ```
 
+## Changelog
+
+Version 2.0.0 adds uncertainty analysis and corrects several preprocessing, validation and integrity-test methods, so results can differ from 1.x. The desktop tool, the Python package and the QGIS plugin give bit-identical results on the same data. See [CHANGELOG.md](CHANGELOG.md) for the full list.
+
 ## License
 
 MIT License - see [LICENSE](LICENSE).

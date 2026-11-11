@@ -3,6 +3,7 @@ Cross-validation utilities for spectral analysis
 
 @author: Sharad Kumar Gupta
 """
+import contextlib
 import math
 
 import numpy as np
@@ -115,10 +116,8 @@ def _single_threaded(model):
     except Exception:  # noqa: BLE001
         return est
     for key in [k for k in params if k == 'n_jobs' or k.endswith('__n_jobs')]:
-        try:
+        with contextlib.suppress(Exception):
             est.set_params(**{key: 1})
-        except Exception:  # noqa: BLE001
-            pass
     return est
 
 

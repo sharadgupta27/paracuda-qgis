@@ -264,6 +264,35 @@ def overall_severity(summaries):
     return worst
 
 
+def _normal_reference(ax, values, mean, sd, edges, colour, lw, n_points):
+    """Overlay the normal density with the sample's mean and SD, in COUNTS.
+
+    Expected count in a bin of width w is n·w·pdf(x), so the curve is drawn on
+    the histogram's own scale.  (Stretching the curve's peak to the tallest bar
+    instead would hide exactly the departures from normality - skew, a shifted
+    mode - the overlay is there to reveal.)
+    """
+    if not (sd > 0) or values.size <= 5 or len(edges) < 2:
+        return
+    width = float(np.mean(np.diff(edges)))
+    xs = np.linspace(float(edges[0]), float(edges[-1]), n_points)
+    pdf = np.exp(-0.5 * ((xs - mean) / sd) ** 2) / (sd * np.sqrt(2.0 * np.pi))
+    ax.plot(xs, values.size * width * pdf, color=colour, lw=lw, alpha=0.55,
+            label="normal reference")
+
+
+def _hboxplot(ax, values, markersize):
+    """Horizontal boxplot on any Matplotlib version (``vert`` was replaced by
+    ``orientation`` in 3.10 and is deprecated from 3.11)."""
+    kw = dict(widths=0.6, flierprops=dict(marker="o", markersize=markersize,
+                                          markerfacecolor="#d73027",
+                                          markeredgecolor="none", alpha=0.6))
+    try:
+        ax.boxplot(values, orientation="horizontal", **kw)
+    except TypeError:            # Matplotlib < 3.10 (e.g. older QGIS builds)
+        ax.boxplot(values, vert=False, **kw)
+
+
 def _severity_colour(severity, fallback="#222222"):
     return {"ok": "#1a9850", "warn": "#f0a202",
             "problem": "#d73027"}.get(severity, fallback)
@@ -316,19 +345,14 @@ def create_property_figure(df, column, wavelength_cols=None, palette=None):
     ax_txt = fig.add_subplot(gs[2:4, 1])
 
     bins = int(np.clip(np.sqrt(values.size) * 1.5, 8, 60))
-    ax_hist.hist(values, bins=bins, color=accent, alpha=0.75,
-                 edgecolor="white", linewidth=0.5)
+    _counts, edges, _ = ax_hist.hist(values, bins=bins, color=accent, alpha=0.75,
+                                     edgecolor="white", linewidth=0.5)
     ax_hist.axvline(summary["mean"], color="#d73027", lw=1.8,
                     label=f"mean {summary['mean']:.4g}")
     ax_hist.axvline(summary["median"], color="#1a9850", lw=1.8, ls="--",
                     label=f"median {summary['median']:.4g}")
-    if summary["std"] > 0 and values.size > 5:
-        xs = np.linspace(values.min(), values.max(), 300)
-        pdf = np.exp(-0.5 * ((xs - summary["mean"]) / summary["std"]) ** 2)
-        pdf /= pdf.max() or 1.0
-        counts, _ = np.histogram(values, bins=bins)
-        ax_hist.plot(xs, pdf * counts.max(), color=fg, lw=1.3, alpha=0.55,
-                     label="normal reference")
+    _normal_reference(ax_hist, values, summary["mean"], summary["std"], edges,
+                      fg, 1.3, 300)
     ax_hist.legend(fontsize=8, framealpha=0.85)
     ax_hist.set_ylabel("Count", fontsize=9, color=fg)
     ax_hist.tick_params(labelsize=8, colors=fg, labelbottom=False)
@@ -336,10 +360,7 @@ def create_property_figure(df, column, wavelength_cols=None, palette=None):
                       fontweight="bold", color=_severity_colour(
                           summary["severity"], fg))
 
-    ax_box.boxplot(values, vert=False, widths=0.6,
-                   flierprops=dict(marker="o", markersize=3.5,
-                                   markerfacecolor="#d73027",
-                                   markeredgecolor="none", alpha=0.6))
+    _hboxplot(ax_box, values, markersize=3.5)
     ax_box.set_yticks([])
     ax_box.tick_params(labelsize=8, colors=fg)
     ax_box.set_xlabel(str(column), fontsize=9, color=fg)
@@ -463,24 +484,15 @@ def create_distribution_figure(df, columns=None, wavelength_cols=None,
 
         if values.size:
             bins = int(np.clip(np.sqrt(values.size) * 1.5, 8, 40))
-            ax.hist(values, bins=bins, color=accent, alpha=0.75,
-                    edgecolor="white", linewidth=0.5)
+            _counts, edges, _ = ax.hist(values, bins=bins, color=accent, alpha=0.75,
+                                        edgecolor="white", linewidth=0.5)
             ax.axvline(s["mean"], color="#d73027", lw=1.6, label=f"mean {s['mean']:.3g}")
             ax.axvline(s["median"], color="#1a9850", lw=1.6, ls="--",
                        label=f"median {s['median']:.3g}")
             # A normal curve with the same mean/sd makes skew obvious.
-            if s["std"] > 0 and values.size > 5:
-                xs = np.linspace(values.min(), values.max(), 200)
-                pdf = np.exp(-0.5 * ((xs - s["mean"]) / s["std"]) ** 2)
-                pdf /= pdf.max() or 1.0
-                counts, _ = np.histogram(values, bins=bins)
-                ax.plot(xs, pdf * counts.max(), color=fg, lw=1.1, alpha=0.55,
-                        label="normal reference")
+            _normal_reference(ax, values, s["mean"], s["std"], edges, fg, 1.1, 200)
             ax.legend(fontsize=7, framealpha=0.85)
-            ax_box.boxplot(values, vert=False, widths=0.6,
-                           flierprops=dict(marker="o", markersize=3,
-                                           markerfacecolor="#d73027",
-                                           markeredgecolor="none", alpha=0.6))
+            _hboxplot(ax_box, values, markersize=3)
 
         colour = _severity_colour(s["severity"], fg)
         ax.set_title(f"{s['column']}   (skew {s['skewness']:+.2f}, "

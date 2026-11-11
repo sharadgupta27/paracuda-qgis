@@ -25,6 +25,16 @@ changelog=2.0.0
     - Optional SOC stock conversion with GUM + Monte Carlo uncertainty propagation and an uncertainty budget.
     - Hover tooltips on every button, checkbox, drop-down and field, sharing one text table with the desktop tool and the Python package.
     - The Mask background checkbox shows its ampersand again.
+    - Corrected methods (results change; 1.x models keep their transform when loaded): Continuum Removal divides by the upper convex hull; linear Baseline Correction subtracts the lower convex hull; MSC reference from training rows only; derivatives use real band spacing; Optimize Components chooses by training-set CV; Leave-One-Out reports pooled RMSE/R2; failed CV shows no result instead of 0.
+    - PLS-R never fits more components than the numerical rank of the spectra (extra components fitted rounding noise); default component count is 32 capped at the band count, as in the desktop tool.
+    - Integrity tests use shuffled folds (a sorted file could look like "no signal"); permutation p-value is (b+1)/(m+1).
+    - Uncertainty: bootstrap intervals no longer too narrow; finite-sample conformal quantile; exact PIT KS distance; tie-aware Spearman; out-of-fold fold count now matches the desktop tool.
+    - Warning when an image or table is on a different scale from the training spectra (x100, x10000); micrometre image headers converted to nm and the ENVI reflectance scale factor applied; empty cells in unknown data filled along the spectrum.
+    - Prediction maps keep zero and negative values; image prediction uses far less memory.
+    - Results workbook now has Train RPD, Train nRMSEP and the component-optimisation sheet, matching the desktop tool.
+    - Fixed: PCA crashes, K-Fold with Shuffle off, Spectral Outlier Removal models on images, image without header wavelengths, Data Converter dropping sub-micrometre bands, Excel export with long or '/' names, Dark-theme table striping.
+    - Models saved by the desktop tool or the Python package open in the plugin, and the reverse (the uncertainty model inside a 2.0 bundle used to block this).
+    - Desktop tool, Python package and plugin verified to produce bit-identical results on the sample data.
     1.0.2
     - Raster-layer filter resolves the QGIS 3.34+ scoped enum first and only falls back to the pre-3.34 unscoped member, so the Qt6 compatibility check is clean while QGIS 3.30-3.33 keeps working.
     - Renamed an ambiguous single-letter local (E741) and replaced a bare except (E722) in the models backend.
